@@ -435,6 +435,7 @@ local ActiveWpButtons = {}
 local ActiveWpInput = nil
 
 local function CloseWaypointDialog()
+    local wasOpen = Core.IsValidObj(ActiveWpWin)
     for _, b in ipairs(ActiveWpButtons) do
         Core.UnregisterWBPButtonClick(b)
     end
@@ -443,14 +444,16 @@ local function CloseWaypointDialog()
         Core.UnregisterTextInput(ActiveWpInput)
     end
     ActiveWpInput = nil
-    if Core.IsValidObj(ActiveWpWin) then
+    if wasOpen then
         if Core.IsValidObj(ActiveWpWin.WBP_WindowHeader) and Core.IsValidObj(ActiveWpWin.WBP_WindowHeader.CloseButton) then
             Core.UnregisterWBPButtonClick(ActiveWpWin.WBP_WindowHeader.CloseButton)
         end
         pcall(function() ActiveWpWin:RemoveFromParent() end)
     end
     ActiveWpWin = nil
-    SetCursorMode(Core.GetLocalPlayerController(), nil, false)
+    if wasOpen then
+        SetCursorMode(Core.GetLocalPlayerController(), nil, false)
+    end
 end
 
 local RefreshCustomWaypointsInMapUI = nil
