@@ -99,12 +99,9 @@ local function SanitizeSaveKey(name)
     return (s ~= "") and s or "default"
 end
 
-local function GetSidecarDir()
-    return Core.GetModDir() .. "/saves"
-end
-
 local function GetSidecarPath(saveKey)
-    return GetSidecarDir() .. "/" .. SanitizeSaveKey(saveKey) .. ".json"
+    -- Store directly in mod dir (never call os.execute('mkdir ...') on the game thread!)
+    return Core.GetModDir() .. "/bmm_" .. SanitizeSaveKey(saveKey) .. ".json"
 end
 
 local function EscapeJson(s)
@@ -117,11 +114,12 @@ local function MakeLinearColor(c, alpha)
 end
 
 local function SaveStateToDisk()
-    local dir = GetSidecarDir()
-    pcall(function() os.execute('mkdir "' .. dir:gsub("/", "\\") .. '" >nul 2>&1') end)
     local path = GetSidecarPath(State.saveKey)
     local f = io.open(path, "w")
-    if not f then return end
+    if not f then
+        Core.Log("[BetterMapMarkers] Warning: could not write " .. path)
+        return
+    end
 
     local lines = { "{" }
     lines[#lines + 1] = string.format('  "nextWpId": %d,', tonumber(State.nextWpId) or 1)
@@ -1225,27 +1223,27 @@ local function EnhanceMapMarkersPanel(panel)
     local container = panel.Container
     if not Core.IsValidObj(container) then return end
 
-    -- 1. Enhance every built-in WBP_MapObjectEntry_C row inside panel.Container
-    WalkChildren(container, function(node)
-        local cn = ""
-        pcall(function() cn = SafeStr(node:GetClass():GetFName()) end)
-        if cn == "WBP_MapObjectEntry_C" then
-            -- Detect Player rows: their native WBP_CheckBox is collapsed/hidden (or Saveable Object is a PlayerObject)
-            local isPlayerRow = false
-            pcall(function()
-                if Core.IsValidObj(node.WBP_CheckBox) then
-                    local vis = node.WBP_CheckBox:GetVisibility()
-                    if vis == 1 or vis == 2 then isPlayerRow = true end
-                end
-                local so = node["Saveable Object"]
-                if Core.IsValidObj(so) then
-                    local soCls = SafeStr(so:GetClass():GetFName()):lower()
-                    if soCls:find("player", 1, true) then isPlayerRow = true end
-                end
-            end)
-            EnhanceMapObjectEntry(node, pc, isPlayerRow)
+    -- 1. Enhance every built-in WBP_MapObjectEntry_C row (direct FindAllOf: only ~15-30 instances exist!)
+    local okEntries, entries = pcall(FindAllOf, "WBP_MapObjectEntry_C")
+    if okEntries and entries then
+        for _, node in ipairs(entries) do
+            if Core.IsValidObj(node) then
+                local isPlayerRow = false
+                pcall(function()
+                    if Core.IsValidObj(node.WBP_CheckBox) then
+                        local vis = node.WBP_CheckBox:GetVisibility()
+                        if vis == 1 or vis == 2 then isPlayerRow = true end
+                    end
+                    local so = node["Saveable Object"]
+                    if Core.IsValidObj(so) then
+                        local soCls = SafeStr(so:GetClass():GetFName()):lower()
+                        if soCls:find("player", 1, true) then isPlayerRow = true end
+                    end
+                end)
+                pcall(EnhanceMapObjectEntry, node, pc, isPlayerRow)
+            end
         end
-    end)
+    end
 
     -- 2. (d) Append / refresh Custom Waypoints section at the bottom of panel.Container
     local pAddr = panel:GetAddress()
@@ -1423,6 +1421,34 @@ function Feature.RegisterHooks()
                 if Core.IsValidObj(panel) then
                     pcall(EnhanceMapMarkersPanel, panel)
                 end
+            end)
+        end
+    )
+
+    -- 3b. Direct hook on WBP_MapObjectEntry_C:SetObject so every row gets enhanced immediately on creation
+    Core.TryRegisterHook(
+        "BMM_MapObjectEntry_SetObject",
+        "/Game/Blueprints/Widgets/HUDs/Map/WBP_MapObjectEntry.WBP_MapObjectEntry_C:SetObject",
+        function(Context)
+            local entry = Context:get()
+            if not Core.IsValidObj(entry) then return end
+            ExecuteInGameThreadWithDelay(40, function()
+                if not Core.IsValidObj(entry) then return end
+                local pc = Core.GetLocalPlayerController()
+                if not Core.IsValidObj(pc) then return end
+                local isPlayerRow = false
+                pcall(function()
+                    if Core.IsValidObj(entry.WBP_CheckBox) then
+                        local vis = entry.WBP_CheckBox:GetVisibility()
+                        if vis == 1 or vis == 2 then isPlayerRow = true end
+                    end
+                    local so = entry["Saveable Object"]
+                    if Core.IsValidObj(so) then
+                        local soCls = SafeStr(so:GetClass():GetFName()):lower()
+                        if soCls:find("player", 1, true) then isPlayerRow = true end
+                    end
+                end)
+                pcall(EnhanceMapObjectEntry, entry, pc, isPlayerRow)
             end)
         end
     )
