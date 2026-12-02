@@ -27,6 +27,7 @@ local PATHS = {
     HorizontalBoxClass = "/Script/UMG.HorizontalBox",
     VerticalBoxClass   = "/Script/UMG.VerticalBox",
     SizeBoxClass       = "/Script/UMG.SizeBox",
+    OverlayClass       = "/Script/UMG.Overlay",
     ImageClass         = "/Script/UMG.Image",
     ButtonClass        = "/Script/UMG.Button",
     CheckBoxClass      = "/Script/UMG.CheckBox",
@@ -306,43 +307,76 @@ local function SetCursorMode(pc, win, active)
     end
 end
 
--- Helper to create a clean clickable color swatch button using WBP_Button_C
-local function CreateColorSwatchButton(parentWin, pc, outer, paletteIdx, sizePx, onClick)
-    local sz = sizePx or 24.0
+-- Helper to create a reliable clickable button backed by WBP_Button_C + Overlay (so label/color renders cleanly)
+local function CreateOverlayButton(parentWin, pc, outer, labelStr, bgColor, widthPx, heightPx, onClick)
     local box = Core.CreateRawWidget(PATHS.SizeBoxClass, outer)
+    local ov = Core.CreateRawWidget(PATHS.OverlayClass, outer)
     local btn = Core.CreateUserWidget(PATHS.WBPButtonClass, parentWin, pc)
-    if not (Core.IsValidObj(box) and Core.IsValidObj(btn)) then return nil, nil end
+    if not (Core.IsValidObj(box) and Core.IsValidObj(ov) and Core.IsValidObj(btn)) then return nil, nil, nil end
     pcall(function()
-        box:SetWidthOverride(sz)
-        box:SetHeightOverride(sz)
+        if widthPx then box:SetWidthOverride(widthPx) end
+        if heightPx then box:SetHeightOverride(heightPx) end
     end)
-    local col = GetPaletteEntry(paletteIdx)
-    pcall(function()
-        if btn.SetBackgroundColor then btn:SetBackgroundColor(MakeLinearColor(col, 1.0)) end
-        if btn.Button and btn.Button.SetBackgroundColor then
-            btn.Button:SetBackgroundColor(MakeLinearColor(col, 1.0))
+    local bSlot = ov:AddChildToOverlay(btn)
+    if Core.IsValidObj(bSlot) then
+        pcall(function() bSlot:SetHorizontalAlignment(0); bSlot:SetVerticalAlignment(0) end)
+    end
+    local fillBorder = nil
+    if bgColor then
+        fillBorder = Core.CreateRawWidget(PATHS.BorderClass, outer)
+        if Core.IsValidObj(fillBorder) then
+            pcall(function()
+                fillBorder:SetVisibility(3) -- HitTestInvisible
+                fillBorder:SetBrushColor(bgColor)
+            end)
+            local fSlot = ov:AddChildToOverlay(fillBorder)
+            if Core.IsValidObj(fSlot) then
+                pcall(function()
+                    fSlot:SetHorizontalAlignment(0)
+                    fSlot:SetVerticalAlignment(0)
+                    fSlot:SetPadding({ Left = 2.0, Top = 2.0, Right = 2.0, Bottom = 2.0 })
+                end)
+            end
         end
-        if Core.IsValidObj(btn.WBP_Text) then
-            btn.WBP_Text:SetText(Core.MakeText(""))
+    end
+    if labelStr and labelStr ~= "" then
+        local txt = Core.CreateUserWidget(PATHS.WBPTextClass, parentWin, pc)
+        if Core.IsValidObj(txt) then
+            pcall(function()
+                txt:SetVisibility(3) -- HitTestInvisible
+                txt:SetSize(12)
+                txt:SetText(Core.MakeText(labelStr))
+            end)
+            local tSlot = ov:AddChildToOverlay(txt)
+            if Core.IsValidObj(tSlot) then
+                pcall(function()
+                    tSlot:SetHorizontalAlignment(2)
+                    tSlot:SetVerticalAlignment(2)
+                    tSlot:SetPadding({ Left = 8.0, Top = 2.0, Right = 8.0, Bottom = 2.0 })
+                end)
+            end
         end
-    end)
-    box:AddChild(btn)
+    end
+    box:AddChild(ov)
     if type(onClick) == "function" then
         Core.RegisterWBPButtonClick(btn, function()
             ExecuteInGameThreadWithDelay(10, onClick)
         end)
     end
-    return box, btn
+    return box, btn, fillBorder
 end
 
-local function UpdateSwatchButtonColor(btn, paletteIdx)
-    if not Core.IsValidObj(btn) then return end
+local function CreateColorSwatchButton(parentWin, pc, outer, paletteIdx, sizePx, onClick)
+    local sz = sizePx or 24.0
+    local col = GetPaletteEntry(paletteIdx)
+    return CreateOverlayButton(parentWin, pc, outer, nil, MakeLinearColor(col, 1.0), sz, sz, onClick)
+end
+
+local function UpdateSwatchButtonColor(fillBorder, paletteIdx)
+    if not Core.IsValidObj(fillBorder) then return end
     local col = GetPaletteEntry(paletteIdx)
     pcall(function()
-        if btn.SetBackgroundColor then btn:SetBackgroundColor(MakeLinearColor(col, 1.0)) end
-        if btn.Button and btn.Button.SetBackgroundColor then
-            btn.Button:SetBackgroundColor(MakeLinearColor(col, 1.0))
-        end
+        fillBorder:SetBrushColor(MakeLinearColor(col, 1.0))
     end)
 end
 
@@ -369,15 +403,26 @@ end
 
 local function AttachToWindowBase(win, contentWidget)
     if not (Core.IsValidObj(win) and Core.IsValidObj(contentWidget)) then return end
+    local outer = Core.GetWidgetOuter(win)
+    local padBorder = Core.CreateRawWidget(PATHS.BorderClass, outer)
+    local wrapped = contentWidget
+    if Core.IsValidObj(padBorder) then
+        pcall(function()
+            padBorder:SetBrushColor({ R = 0.0, G = 0.0, B = 0.0, A = 0.0 })
+            padBorder:SetPadding({ Left = 14.0, Top = 12.0, Right = 14.0, Bottom = 12.0 })
+            padBorder:AddChild(contentWidget)
+            wrapped = padBorder
+        end)
+    end
     local attached = false
     if Core.IsValidObj(win.Content) then
-        local okC = pcall(function() win.Content:AddChild(contentWidget) end)
+        local okC = pcall(function() win.Content:AddChild(wrapped) end)
         if okC then attached = true end
     end
     if not attached and Core.IsValidObj(win.ContentBorder) then
-        pcall(function() win.ContentBorder:AddChild(contentWidget) end)
+        pcall(function() win.ContentBorder:AddChild(wrapped) end)
     end
-    pcall(function() win:SetContentForSlot(FName("Content"), contentWidget) end)
+    pcall(function() win:SetContentForSlot(FName("Content"), wrapped) end)
 end
 
 local function OpenPalettePopup(title, currentIdx, onPicked)
@@ -533,7 +578,7 @@ local function OpenWaypointDialog(existingWp)
 
     -- 2. Palette color preview + swatch grid
     local colorHeaderRow = Core.CreateRawWidget(PATHS.HorizontalBoxClass, outer)
-    local previewBtn = nil
+    local previewFill = nil
     if Core.IsValidObj(colorHeaderRow) then
         local colLbl = Core.CreateUserWidget(PATHS.WBPTextClass, win, pc)
         if Core.IsValidObj(colLbl) then
@@ -546,8 +591,8 @@ local function OpenWaypointDialog(existingWp)
                 pcall(function() lSlot:SetPadding({ Left = 0.0, Top = 2.0, Right = 8.0, Bottom = 2.0 }) end)
             end
         end
-        local prevBox, pBtn = CreateColorSwatchButton(win, pc, outer, selectedColorIdx, 22.0, nil)
-        previewBtn = pBtn
+        local prevBox, _, pFill = CreateColorSwatchButton(win, pc, outer, selectedColorIdx, 22.0, nil)
+        previewFill = pFill
         if Core.IsValidObj(prevBox) then
             colorHeaderRow:AddChildToHorizontalBox(prevBox)
         end
@@ -563,7 +608,7 @@ local function OpenWaypointDialog(existingWp)
                 if pIdx <= #PALETTE_COLORS then
                     local swBox, swBtn = CreateColorSwatchButton(win, pc, outer, pIdx, 26.0, function()
                         selectedColorIdx = pIdx
-                        UpdateSwatchButtonColor(previewBtn, pIdx)
+                        UpdateSwatchButtonColor(previewFill, pIdx)
                     end)
                     if Core.IsValidObj(swBox) then
                         ActiveWpButtons[#ActiveWpButtons + 1] = swBtn
@@ -594,85 +639,68 @@ local function OpenWaypointDialog(existingWp)
     -- 4. Action buttons: Save, Delete (Trash) if editing, Cancel
     local btnRow = Core.CreateRawWidget(PATHS.HorizontalBoxClass, outer)
     if Core.IsValidObj(btnRow) then
-        local saveBtn = Core.CreateUserWidget(PATHS.WBPButtonClass, win, pc)
-        if Core.IsValidObj(saveBtn) then
-            ActiveWpButtons[#ActiveWpButtons + 1] = saveBtn
+        local saveBox, saveBtn = CreateOverlayButton(win, pc, outer, "Save", { R = 0.14, G = 0.45, B = 0.22, A = 0.95 }, 92.0, 30.0, function()
+            local wpName = ""
             pcall(function()
-                if Core.IsValidObj(saveBtn.WBP_Text) then saveBtn.WBP_Text:SetText(Core.MakeText("Save")) end
+                if Core.IsValidObj(nameInput) and Core.IsValidObj(nameInput.EditableTextBox_80) then
+                    wpName = SafeStr(nameInput.EditableTextBox_80:GetText())
+                end
             end)
-            Core.RegisterWBPButtonClick(saveBtn, function()
-                ExecuteInGameThreadWithDelay(10, function()
-                    local wpName = ""
-                    pcall(function()
-                        if Core.IsValidObj(nameInput) and Core.IsValidObj(nameInput.EditableTextBox_80) then
-                            wpName = SafeStr(nameInput.EditableTextBox_80:GetText())
-                        end
-                    end)
-                    wpName = NormalizeMarkerKey(wpName)
-                    if wpName == "" then wpName = "Waypoint " .. tostring(State.nextWpId) end
+            wpName = NormalizeMarkerKey(wpName)
+            if wpName == "" then wpName = "Waypoint " .. tostring(State.nextWpId) end
 
-                    if existingWp then
-                        existingWp.name = wpName
-                        existingWp.colorIdx = selectedColorIdx
-                    else
-                        local newWp = {
-                            id       = State.nextWpId,
-                            name     = wpName,
-                            x        = wx,
-                            y        = wy,
-                            z        = wz,
-                            colorIdx = selectedColorIdx,
-                            enabled  = true,
-                        }
-                        State.nextWpId = State.nextWpId + 1
-                        State.waypoints[#State.waypoints + 1] = newWp
-                    end
-                    SaveStateToDisk()
-                    CloseWaypointDialog()
-                    if RefreshCustomWaypointsInMapUI then pcall(RefreshCustomWaypointsInMapUI) end
-                    if EnsureHudOverlay then pcall(EnsureHudOverlay) end
-                end)
-            end)
-            local sSlot = btnRow:AddChildToHorizontalBox(saveBtn)
+            if existingWp then
+                existingWp.name = wpName
+                existingWp.colorIdx = selectedColorIdx
+            else
+                local newWp = {
+                    id       = State.nextWpId,
+                    name     = wpName,
+                    x        = wx,
+                    y        = wy,
+                    z        = wz,
+                    colorIdx = selectedColorIdx,
+                    enabled  = true,
+                }
+                State.nextWpId = State.nextWpId + 1
+                State.waypoints[#State.waypoints + 1] = newWp
+            end
+            SaveStateToDisk()
+            CloseWaypointDialog()
+            if RefreshCustomWaypointsInMapUI then pcall(RefreshCustomWaypointsInMapUI) end
+            if EnsureHudOverlay then pcall(EnsureHudOverlay) end
+        end)
+        if Core.IsValidObj(saveBox) then
+            ActiveWpButtons[#ActiveWpButtons + 1] = saveBtn
+            local sSlot = btnRow:AddChildToHorizontalBox(saveBox)
             if Core.IsValidObj(sSlot) then pcall(function() sSlot:SetPadding({ Left = 0.0, Top = 0.0, Right = 8.0, Bottom = 0.0 }) end) end
         end
 
         if existingWp then
-            local delBtn = Core.CreateUserWidget(PATHS.WBPButtonClass, win, pc)
-            if Core.IsValidObj(delBtn) then
+            local delBox, delBtn = CreateOverlayButton(win, pc, outer, "Delete", UI_COLORS.DangerRed, 92.0, 30.0, function()
+                for i = #State.waypoints, 1, -1 do
+                    if State.waypoints[i].id == existingWp.id then
+                        table.remove(State.waypoints, i)
+                        break
+                    end
+                end
+                SaveStateToDisk()
+                CloseWaypointDialog()
+                if RefreshCustomWaypointsInMapUI then pcall(RefreshCustomWaypointsInMapUI) end
+            end)
+            if Core.IsValidObj(delBox) then
                 ActiveWpButtons[#ActiveWpButtons + 1] = delBtn
-                pcall(function()
-                    if delBtn.SetBackgroundColor then delBtn:SetBackgroundColor(UI_COLORS.DangerRed) end
-                    if Core.IsValidObj(delBtn.WBP_Text) then delBtn.WBP_Text:SetText(Core.MakeText("Delete")) end
-                end)
-                Core.RegisterWBPButtonClick(delBtn, function()
-                    ExecuteInGameThreadWithDelay(10, function()
-                        for i = #State.waypoints, 1, -1 do
-                            if State.waypoints[i].id == existingWp.id then
-                                table.remove(State.waypoints, i)
-                                break
-                            end
-                        end
-                        SaveStateToDisk()
-                        CloseWaypointDialog()
-                        if RefreshCustomWaypointsInMapUI then pcall(RefreshCustomWaypointsInMapUI) end
-                    end)
-                end)
-                local dSlot = btnRow:AddChildToHorizontalBox(delBtn)
+                local dSlot = btnRow:AddChildToHorizontalBox(delBox)
                 if Core.IsValidObj(dSlot) then pcall(function() dSlot:SetPadding({ Left = 0.0, Top = 0.0, Right = 8.0, Bottom = 0.0 }) end) end
             end
         end
 
-        local cancelBtn = Core.CreateUserWidget(PATHS.WBPButtonClass, win, pc)
-        if Core.IsValidObj(cancelBtn) then
+        local cancelBox, cancelBtn = CreateOverlayButton(win, pc, outer, "Cancel", { R = 0.18, G = 0.20, B = 0.24, A = 0.95 }, 92.0, 30.0, function()
+            CloseWaypointDialog()
+        end)
+        if Core.IsValidObj(cancelBox) then
             ActiveWpButtons[#ActiveWpButtons + 1] = cancelBtn
-            pcall(function()
-                if Core.IsValidObj(cancelBtn.WBP_Text) then cancelBtn.WBP_Text:SetText(Core.MakeText("Cancel")) end
-            end)
-            Core.RegisterWBPButtonClick(cancelBtn, function()
-                ExecuteInGameThreadWithDelay(10, CloseWaypointDialog)
-            end)
-            btnRow:AddChildToHorizontalBox(cancelBtn)
+            btnRow:AddChildToHorizontalBox(cancelBox)
         end
 
         rootV:AddChildToVerticalBox(btnRow)
@@ -1312,33 +1340,49 @@ local LastInspectedWindowAddr = nil
 local LoggedWindowClasses = {}
 local MapDiscoveryLogged = false
 
+local function DumpWidgetSchema(tag, clsName)
+    local ok, w = pcall(FindFirstOf, clsName)
+    if not ok or not Core.IsValidObj(w) then
+        Core.Log(string.format("[BetterMapMarkers] Schema[%s] %s: not found", tag, clsName))
+        return
+    end
+    local cls = nil
+    pcall(function() cls = w:GetClass() end)
+    if not Core.IsValidObj(cls) then return end
+    local fullPath = SafeStr(cls:GetFullName())
+    local props = {}
+    local funcs = {}
+    pcall(function()
+        if cls.ForEachProperty then
+            cls:ForEachProperty(function(p)
+                local pn = SafeStr(p:GetFName())
+                if pn ~= "" and #props < 40 then props[#props + 1] = pn end
+            end)
+        end
+        if cls.ForEachFunction then
+            cls:ForEachFunction(function(fn)
+                local fnName = SafeStr(fn:GetFName())
+                if fnName ~= "" and #funcs < 35 then funcs[#funcs + 1] = fnName end
+            end)
+        end
+    end)
+    Core.Log(string.format("[BetterMapMarkers] Schema[%s] path=%s props=[%s] funcs=[%s]",
+        tag, fullPath, table.concat(props, ","), table.concat(funcs, ",")))
+end
+
 local function DiscoverMapMarkersWidgetOnce()
     if MapDiscoveryLogged then return end
     MapDiscoveryLogged = true
-    local okAll, list = pcall(FindAllOf, "UserWidget")
-    if not okAll or not list then return end
-    local found = {}
-    for _, w in ipairs(list) do
-        if Core.IsValidObj(w) then
-            local cn = ""
-            pcall(function() cn = w:GetClass():GetFName():ToString() end)
-            local low = cn:lower()
-            if low:find("marker", 1, true) or low:find("map", 1, true) or low:find("waypoint", 1, true) or low:find("palette", 1, true) or low:find("color", 1, true) then
-                local vis = false
-                pcall(function() vis = (w:IsVisible() == true) end)
-                found[cn .. (vis and "(vis)" or "(hid)")] = w
-            end
-        end
+    for _, spec in ipairs({
+        { "Palettes",   "WBP_ColourPalettes_C" },
+        { "MapMarkers", "WBP_MapMarkers_C" },
+        { "POIList",    "WBP_MapPOIList_C" },
+        { "ObjEntry",   "WBP_MapObjectEntry_C" },
+        { "HUDMgr",     "WBP_HUDMarkerManager_C" },
+        { "HUDMarker",  "WBP_HUDMarker_C" },
+    }) do
+        pcall(DumpWidgetSchema, spec[1], spec[2])
     end
-    local names = {}
-    for k, w in pairs(found) do
-        names[#names + 1] = k
-        if k:find("(vis)", 1, true) and (k:lower():find("marker", 1, true) or k:lower():find("map", 1, true)) then
-            pcall(EnhanceWorldMapMarkersPanel, w)
-        end
-    end
-    table.sort(names)
-    Core.Log("[BetterMapMarkers] Discovery widgets: " .. table.concat(names, ", "))
 end
 
 local function StartMapWindowWatcher()
