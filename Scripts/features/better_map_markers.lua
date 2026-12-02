@@ -367,6 +367,19 @@ local function ClosePalettePopup()
     ActivePaletteWin = nil
 end
 
+local function AttachToWindowBase(win, contentWidget)
+    if not (Core.IsValidObj(win) and Core.IsValidObj(contentWidget)) then return end
+    local attached = false
+    if Core.IsValidObj(win.Content) then
+        local okC = pcall(function() win.Content:AddChild(contentWidget) end)
+        if okC then attached = true end
+    end
+    if not attached and Core.IsValidObj(win.ContentBorder) then
+        pcall(function() win.ContentBorder:AddChild(contentWidget) end)
+    end
+    pcall(function() win:SetContentForSlot(FName("Content"), contentWidget) end)
+end
+
 local function OpenPalettePopup(title, currentIdx, onPicked)
     ClosePalettePopup()
     local pc = Core.GetLocalPlayerController()
@@ -377,9 +390,9 @@ local function OpenPalettePopup(title, currentIdx, onPicked)
     ActivePaletteWin = win
 
     pcall(function()
-        if Core.IsValidObj(win.WBP_WindowHeader) and Core.IsValidObj(win.WBP_WindowHeader.WBP_Text) then
-            win.WBP_WindowHeader.WBP_Text:SetText(Core.MakeText(title or "Marker Color"))
-        end
+        win:SetWindowName(Core.MakeText(title or "Marker Color"))
+        win:AddToViewport(80)
+        win:SetAnchorsInViewport({ Minimum = { X = 0.40, Y = 0.34 }, Maximum = { X = 0.60, Y = 0.62 } })
         if Core.IsValidObj(win.WBP_WindowHeader) and Core.IsValidObj(win.WBP_WindowHeader.CloseButton) then
             Core.RegisterWBPButtonClick(win.WBP_WindowHeader.CloseButton, function()
                 ExecuteInGameThreadWithDelay(10, ClosePalettePopup)
@@ -390,6 +403,7 @@ local function OpenPalettePopup(title, currentIdx, onPicked)
     local outer = Core.GetWidgetOuter(win)
     local rootV = Core.CreateRawWidget(PATHS.VerticalBoxClass, outer)
     if Core.IsValidObj(rootV) then
+        AttachToWindowBase(win, rootV)
         local colsPerRow = 4
         for rowStart = 1, #PALETTE_COLORS, colsPerRow do
             local hRow = Core.CreateRawWidget(PATHS.HorizontalBoxClass, outer)
@@ -413,17 +427,7 @@ local function OpenPalettePopup(title, currentIdx, onPicked)
                 rootV:AddChildToVerticalBox(hRow)
             end
         end
-        if Core.IsValidObj(win.ContentSlot) then
-            pcall(function() win.ContentSlot:AddChild(rootV) end)
-        elseif Core.IsValidObj(win.WindowContent) then
-            pcall(function() win.WindowContent:AddChild(rootV) end)
-        end
     end
-
-    pcall(function()
-        win:AddToViewport(80)
-        win:SetAnchorsInViewport({ Minimum = { X = 0.40, Y = 0.34 }, Maximum = { X = 0.60, Y = 0.62 } })
-    end)
 end
 
 --------------------------------------------------------------------------------
@@ -440,9 +444,6 @@ local function CloseWaypointDialog()
         Core.UnregisterWBPButtonClick(b)
     end
     ActiveWpButtons = {}
-    if Core.IsValidObj(ActiveWpInput) then
-        Core.UnregisterTextInput(ActiveWpInput)
-    end
     ActiveWpInput = nil
     if wasOpen then
         if Core.IsValidObj(ActiveWpWin.WBP_WindowHeader) and Core.IsValidObj(ActiveWpWin.WBP_WindowHeader.CloseButton) then
@@ -486,9 +487,9 @@ local function OpenWaypointDialog(existingWp)
     ActiveWpWin = win
 
     pcall(function()
-        if Core.IsValidObj(win.WBP_WindowHeader) and Core.IsValidObj(win.WBP_WindowHeader.WBP_Text) then
-            win.WBP_WindowHeader.WBP_Text:SetText(Core.MakeText(existingWp and "Edit Waypoint" or "Create Waypoint"))
-        end
+        win:SetWindowName(Core.MakeText(existingWp and "Edit Waypoint" or "Create Waypoint"))
+        win:AddToViewport(70)
+        win:SetAnchorsInViewport({ Minimum = { X = 0.36, Y = 0.30 }, Maximum = { X = 0.64, Y = 0.68 } })
         if Core.IsValidObj(win.WBP_WindowHeader) and Core.IsValidObj(win.WBP_WindowHeader.CloseButton) then
             Core.RegisterWBPButtonClick(win.WBP_WindowHeader.CloseButton, function()
                 ExecuteInGameThreadWithDelay(10, CloseWaypointDialog)
@@ -502,6 +503,7 @@ local function OpenWaypointDialog(existingWp)
         CloseWaypointDialog()
         return
     end
+    AttachToWindowBase(win, rootV)
 
     -- 1. Name label + text input
     local nameLbl = Core.CreateUserWidget(PATHS.WBPTextClass, win, pc)
@@ -676,16 +678,6 @@ local function OpenWaypointDialog(existingWp)
         rootV:AddChildToVerticalBox(btnRow)
     end
 
-    if Core.IsValidObj(win.ContentSlot) then
-        pcall(function() win.ContentSlot:AddChild(rootV) end)
-    elseif Core.IsValidObj(win.WindowContent) then
-        pcall(function() win.WindowContent:AddChild(rootV) end)
-    end
-
-    pcall(function()
-        win:AddToViewport(70)
-        win:SetAnchorsInViewport({ Minimum = { X = 0.36, Y = 0.32 }, Maximum = { X = 0.64, Y = 0.66 } })
-    end)
     SetCursorMode(pc, win, true)
 end
 
@@ -1313,9 +1305,41 @@ RefreshCustomWaypointsInMapUI = function()
     end
 end
 
--- Lightweight watcher that only checks widgetSub.CurrentWindow when the mouse cursor is visible (0ms in gameplay!)
+-- Lightweight watcher that checks widgetSub.CurrentWindow when cursor is visible (0ms in gameplay!)
+-- Plus a one-shot discovery when M is pressed to log the exact Map Markers & HUD Marker Blueprint classes.
 local MapWatcherActive = false
 local LastInspectedWindowAddr = nil
+local LoggedWindowClasses = {}
+local MapDiscoveryLogged = false
+
+local function DiscoverMapMarkersWidgetOnce()
+    if MapDiscoveryLogged then return end
+    MapDiscoveryLogged = true
+    local okAll, list = pcall(FindAllOf, "UserWidget")
+    if not okAll or not list then return end
+    local found = {}
+    for _, w in ipairs(list) do
+        if Core.IsValidObj(w) then
+            local cn = ""
+            pcall(function() cn = w:GetClass():GetFName():ToString() end)
+            local low = cn:lower()
+            if low:find("marker", 1, true) or low:find("map", 1, true) or low:find("waypoint", 1, true) or low:find("palette", 1, true) or low:find("color", 1, true) then
+                local vis = false
+                pcall(function() vis = (w:IsVisible() == true) end)
+                found[cn .. (vis and "(vis)" or "(hid)")] = w
+            end
+        end
+    end
+    local names = {}
+    for k, w in pairs(found) do
+        names[#names + 1] = k
+        if k:find("(vis)", 1, true) and (k:lower():find("marker", 1, true) or k:lower():find("map", 1, true)) then
+            pcall(EnhanceWorldMapMarkersPanel, w)
+        end
+    end
+    table.sort(names)
+    Core.Log("[BetterMapMarkers] Discovery widgets: " .. table.concat(names, ", "))
+end
 
 local function StartMapWindowWatcher()
     if MapWatcherActive then return end
@@ -1333,8 +1357,13 @@ local function StartMapWindowWatcher()
                     if addr ~= LastInspectedWindowAddr then
                         LastInspectedWindowAddr = addr
                         local clsName = ""
-                        pcall(function() clsName = curWin:GetClass():GetFName():ToString():lower() end)
-                        if clsName:find("map", 1, true) then
+                        pcall(function() clsName = curWin:GetClass():GetFName():ToString() end)
+                        if clsName ~= "" and not LoggedWindowClasses[clsName] then
+                            LoggedWindowClasses[clsName] = true
+                            Core.Log("[BetterMapMarkers] CurrentWindow opened: " .. clsName)
+                        end
+                        local low = clsName:lower()
+                        if low:find("map", 1, true) or low:find("galaxy", 1, true) or low:find("sector", 1, true) or low:find("nav", 1, true) or low:find("universe", 1, true) then
                             ExecuteInGameThreadWithDelay(150, function()
                                 if Core.IsValidObj(curWin) then
                                     pcall(EnhanceWorldMapMarkersPanel, curWin)
@@ -1368,6 +1397,11 @@ function Feature.Init()
             OpenWaypointDialog(nil)
         end,
     })
+    if Key and Key.M then
+        RegisterKeyBind(Key.M, function()
+            ExecuteInGameThreadWithDelay(350, DiscoverMapMarkersWidgetOnce)
+        end)
+    end
     if Key and Key.ESCAPE then
         RegisterKeyBind(Key.ESCAPE, function()
             if Core.IsValidObj(ActivePaletteWin) then
@@ -1381,6 +1415,20 @@ function Feature.Init()
 end
 
 function Feature.RegisterHooks()
+    Core.TryRegisterHook(
+        "WindowBase_CloseWindow_BMM",
+        "/Game/Blueprints/Widgets/Basic/WBP_WindowBase.WBP_WindowBase_C:BndEvt__WBP_WindowBase_WBP_WindowHeader_K2Node_ComponentBoundEvent_1_CloseWindow__DelegateSignature",
+        function(Context)
+            local w = Context:get()
+            if not Core.IsValidObj(w) then return end
+            local wAddr = w:GetAddress()
+            if Core.IsValidObj(ActivePaletteWin) and wAddr == ActivePaletteWin:GetAddress() then
+                ExecuteInGameThreadWithDelay(10, ClosePalettePopup)
+            elseif Core.IsValidObj(ActiveWpWin) and wAddr == ActiveWpWin:GetAddress() then
+                ExecuteInGameThreadWithDelay(10, CloseWaypointDialog)
+            end
+        end
+    )
     Core.TryRegisterHook(
         "BMM_LoadExistingGame",
         "/Script/MainSequence.DMSWorldSubsystem:LoadExistingGame",
