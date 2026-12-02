@@ -42,12 +42,31 @@ local DEFAULT_WP_COLOR = { R = 0.96, G = 0.72, B = 0.14 }
 local DEFAULT_PLAYER_COLOR = { R = 0.24, G = 0.88, B = 0.40 }
 
 local UI_COLORS = {
-    HeaderOrange = { R = 0.84, G = 0.53, B = 0.06, A = 1.0 },
+    HeaderOrange = { R = 0.62, G = 0.24, B = 0.005, A = 1.0 }, -- Linear RGB matching native sRGB orange headers
     DangerRed    = { R = 0.78, G = 0.18, B = 0.18, A = 0.95 },
     SaveGreen    = { R = 0.14, G = 0.48, B = 0.24, A = 0.95 },
     CancelGray   = { R = 0.18, G = 0.20, B = 0.24, A = 0.95 },
     CheckOn      = { R = 0.92, G = 0.94, B = 0.98, A = 1.0 },
     CheckOff     = { R = 0.10, G = 0.12, B = 0.15, A = 0.95 },
+}
+
+local PALETTE_SWATCHES = {
+    { R = 0.18, G = 0.62, B = 1.00 }, -- Vanilla Cyan
+    { R = 0.88, G = 0.48, B = 0.02 }, -- Gold / Amber
+    { R = 0.92, G = 0.20, B = 0.02 }, -- Orange
+    { R = 0.85, G = 0.06, B = 0.06 }, -- Red
+    { R = 0.90, G = 0.12, B = 0.42 }, -- Pink
+    { R = 0.62, G = 0.06, B = 0.85 }, -- Magenta
+    { R = 0.30, G = 0.10, B = 0.95 }, -- Violet
+    { R = 0.06, G = 0.26, B = 0.98 }, -- Blue
+    { R = 0.03, G = 0.68, B = 0.56 }, -- Teal
+    { R = 0.06, G = 0.72, B = 0.14 }, -- Green
+    { R = 0.44, G = 0.86, B = 0.04 }, -- Lime
+    { R = 0.95, G = 0.82, B = 0.04 }, -- Yellow
+    { R = 0.92, G = 0.94, B = 0.98 }, -- White
+    { R = 0.45, G = 0.52, B = 0.62 }, -- Silver
+    { R = 0.98, G = 0.28, B = 0.20 }, -- Coral
+    { R = 0.26, G = 0.94, B = 0.58 }, -- Mint
 }
 
 --------------------------------------------------------------------------------
@@ -371,29 +390,73 @@ local function CreateOverlayButton(parentWin, pc, outer, labelStr, bgColor, widt
     return box, btn, fillBorder, txtWidget
 end
 
-local function CreateNativeColourPalettesWidget(parentWin, pc, onColorPicked)
-    local palW = Core.CreateUserWidget(PATHS.ColourPalettesClass, parentWin, pc)
-    if not Core.IsValidObj(palW) then return nil end
-    PaletteCallbackByWidget[palW:GetAddress()] = onColorPicked
-    pcall(function()
-        if palW.SetDesignerMode then palW:SetDesignerMode(false) end
-        if palW.BuildList then palW:BuildList() end
-    end)
-    return palW
+local ColourDiagLogged = false
+
+local function BuildColourPickerGrid(parentWin, pc, outer, btnRegistry, onColorPicked)
+    if not ColourDiagLogged then
+        ColourDiagLogged = true
+        -- One-shot log of any native Colour/Color/Picker widget classes so we can adopt native HSV picker if present
+        pcall(function()
+            local okAll, list = pcall(FindAllOf, "WidgetBlueprintGeneratedClass")
+            if okAll and list then
+                local matches = {}
+                for _, c in ipairs(list) do
+                    if Core.IsValidObj(c) then
+                        local n = SafeStr(c:GetFName())
+                        local low = n:lower()
+                        if low:find("colour", 1, true) or low:find("color", 1, true) or low:find("picker", 1, true) or low:find("palette", 1, true) then
+                            matches[#matches + 1] = n
+                        end
+                    end
+                end
+                table.sort(matches)
+                Core.Log("[BetterMapMarkers] Native colour classes: " .. table.concat(matches, ", "))
+            end
+        end)
+    end
+
+    local gridV = Core.CreateRawWidget(PATHS.VerticalBoxClass, outer)
+    if not Core.IsValidObj(gridV) then return nil end
+    local colsPerRow = 8
+    for rowStart = 1, #PALETTE_SWATCHES, colsPerRow do
+        local hRow = Core.CreateRawWidget(PATHS.HorizontalBoxClass, outer)
+        if Core.IsValidObj(hRow) then
+            for c = 0, colsPerRow - 1 do
+                local idx = rowStart + c
+                local col = PALETTE_SWATCHES[idx]
+                if col then
+                    local swBox, swBtn = CreateOverlayButton(parentWin, pc, outer, nil, MakeLinearColor(col, 1.0), 30.0, 26.0, function()
+                        if type(onColorPicked) == "function" then
+                            onColorPicked({ R = col.R, G = col.G, B = col.B })
+                        end
+                    end)
+                    if Core.IsValidObj(swBox) then
+                        if btnRegistry then btnRegistry[#btnRegistry + 1] = swBtn end
+                        local sSlot = hRow:AddChildToHorizontalBox(swBox)
+                        if Core.IsValidObj(sSlot) then
+                            pcall(function() sSlot:SetPadding({ Left = 3.0, Top = 3.0, Right = 3.0, Bottom = 3.0 }) end)
+                        end
+                    end
+                end
+            end
+            gridV:AddChildToVerticalBox(hRow)
+        end
+    end
+    return gridV
 end
 
 --------------------------------------------------------------------------------
--- Native Palette Picker Popup (hosts WBP_ColourPalettes_C)
+-- Palette Picker Popup
 --------------------------------------------------------------------------------
 
 local ActivePaletteWin = nil
-local ActivePaletteWidget = nil
+local ActivePaletteButtons = {}
 
 local function ClosePalettePopup()
-    if Core.IsValidObj(ActivePaletteWidget) then
-        PaletteCallbackByWidget[ActivePaletteWidget:GetAddress()] = nil
+    for _, b in ipairs(ActivePaletteButtons) do
+        Core.UnregisterWBPButtonClick(b)
     end
-    ActivePaletteWidget = nil
+    ActivePaletteButtons = {}
     if Core.IsValidObj(ActivePaletteWin) then
         if Core.IsValidObj(ActivePaletteWin.WBP_WindowHeader) and Core.IsValidObj(ActivePaletteWin.WBP_WindowHeader.CloseButton) then
             Core.UnregisterWBPButtonClick(ActivePaletteWin.WBP_WindowHeader.CloseButton)
@@ -415,7 +478,7 @@ local function OpenPalettePopup(title, onPicked)
     pcall(function()
         win:SetWindowName(Core.MakeText(title or "Select Marker Colour"))
         win:AddToViewport(80)
-        win:SetAnchorsInViewport({ Minimum = { X = 0.34, Y = 0.22 }, Maximum = { X = 0.66, Y = 0.76 } })
+        win:SetAnchorsInViewport({ Minimum = { X = 0.36, Y = 0.36 }, Maximum = { X = 0.64, Y = 0.56 } })
         if Core.IsValidObj(win.WBP_WindowHeader) and Core.IsValidObj(win.WBP_WindowHeader.CloseButton) then
             Core.RegisterWBPButtonClick(win.WBP_WindowHeader.CloseButton, function()
                 ExecuteInGameThreadWithDelay(10, ClosePalettePopup)
@@ -423,13 +486,13 @@ local function OpenPalettePopup(title, onPicked)
         end
     end)
 
-    local palW = CreateNativeColourPalettesWidget(win, pc, function(rgb)
+    local outer = Core.GetWidgetOuter(win)
+    local gridV = BuildColourPickerGrid(win, pc, outer, ActivePaletteButtons, function(rgb)
         ClosePalettePopup()
         if type(onPicked) == "function" then onPicked(rgb) end
     end)
-    ActivePaletteWidget = palW
-    if Core.IsValidObj(palW) then
-        AttachToWindowBase(win, palW)
+    if Core.IsValidObj(gridV) then
+        AttachToWindowBase(win, gridV)
     end
 end
 
@@ -491,7 +554,7 @@ local function OpenWaypointDialog(existingWp)
     pcall(function()
         win:SetWindowName(Core.MakeText(existingWp and "Edit Waypoint" or "Create Waypoint"))
         win:AddToViewport(70)
-        win:SetAnchorsInViewport({ Minimum = { X = 0.34, Y = 0.20 }, Maximum = { X = 0.66, Y = 0.78 } })
+        win:SetAnchorsInViewport({ Minimum = { X = 0.35, Y = 0.28 }, Maximum = { X = 0.65, Y = 0.68 } })
         if Core.IsValidObj(win.WBP_WindowHeader) and Core.IsValidObj(win.WBP_WindowHeader.CloseButton) then
             Core.RegisterWBPButtonClick(win.WBP_WindowHeader.CloseButton, function()
                 ExecuteInGameThreadWithDelay(10, CloseWaypointDialog)
@@ -546,19 +609,17 @@ local function OpenWaypointDialog(existingWp)
         if Core.IsValidObj(rSlot) then pcall(function() rSlot:SetPadding({ Left = 0.0, Top = 0.0, Right = 0.0, Bottom = 6.0 }) end) end
     end
 
-    local palW = CreateNativeColourPalettesWidget(win, pc, function(rgb)
+    local palGrid = BuildColourPickerGrid(win, pc, outer, ActiveWpButtons, function(rgb)
         selectedColor = rgb
         if Core.IsValidObj(previewFill) then
             pcall(function() previewFill:SetBrushColor(MakeLinearColor(rgb, 1.0)) end)
         end
     end)
-    ActiveWpPalWidget = palW
-    if Core.IsValidObj(palW) then
-        local pSlot = rootV:AddChildToVerticalBox(palW)
+    if Core.IsValidObj(palGrid) then
+        local pSlot = rootV:AddChildToVerticalBox(palGrid)
         if Core.IsValidObj(pSlot) then
             pcall(function()
-                pSlot:SetSize({ Value = 1.0, SizeRule = 1 }) -- Fill remaining space cleanly inside window
-                pSlot:SetPadding({ Left = 0.0, Top = 0.0, Right = 0.0, Bottom = 8.0 })
+                pSlot:SetPadding({ Left = 0.0, Top = 0.0, Right = 0.0, Bottom = 10.0 })
             end)
         end
     end
@@ -1048,6 +1109,8 @@ local function WalkChildren(parent, visitor)
     end
 end
 
+local EntryLayoutDiagLogged = false
+
 local function EnhanceMapObjectEntry(entry, pc, isPlayerRow)
     if not Core.IsValidObj(entry) then return end
     local addr = entry:GetAddress()
@@ -1066,17 +1129,55 @@ local function EnhanceMapObjectEntry(entry, pc, isPlayerRow)
     titleStr = NormalizeKey(titleStr)
     if titleStr == "" then return end
 
-    -- Find the HorizontalBox that holds WBP_CheckBox inside WBP_MapObjectEntry_C
+    -- Walk up from WBP_CheckBox (or TitleText) to find the enclosing HorizontalBox / GridPanel
     local rowHBox = nil
+    local rowGrid = nil
+    local chainLog = {}
     pcall(function()
-        if Core.IsValidObj(entry.WBP_CheckBox) and entry.WBP_CheckBox.GetParent then
-            local p = entry.WBP_CheckBox:GetParent()
-            if Core.IsValidObj(p) and SafeStr(p:GetClass():GetFName()) == "HorizontalBox" then
+        local cur = Core.IsValidObj(entry.WBP_CheckBox) and entry.WBP_CheckBox or entry.TitleText
+        for _ = 1, 5 do
+            if not Core.IsValidObj(cur) or not cur.GetParent then break end
+            local p = cur:GetParent()
+            if not Core.IsValidObj(p) then break end
+            local cn = SafeStr(p:GetClass():GetFName())
+            chainLog[#chainLog + 1] = cn
+            if cn == "HorizontalBox" then
                 rowHBox = p
+                break
+            elseif cn == "GridPanel" and not Core.IsValidObj(rowGrid) then
+                rowGrid = p
             end
+            cur = p
         end
     end)
-    if not Core.IsValidObj(rowHBox) then return end
+    if not EntryLayoutDiagLogged then
+        EntryLayoutDiagLogged = true
+        Core.Log(string.format("[BetterMapMarkers] MapObjectEntry '%s' parentChain=[%s] isPlayer=%s",
+            titleStr, table.concat(chainLog, " -> "), tostring(isPlayerRow)))
+    end
+
+    local targetPanel = rowHBox or rowGrid
+    if not Core.IsValidObj(targetPanel) then return end
+
+    local function AddToRow(widget, padLeft, padRight)
+        if Core.IsValidObj(rowHBox) then
+            local s = rowHBox:AddChildToHorizontalBox(widget)
+            if Core.IsValidObj(s) then
+                pcall(function() s:SetPadding({ Left = padLeft or 4.0, Top = 2.0, Right = padRight or 4.0, Bottom = 2.0 }); s:SetVerticalAlignment(2) end)
+            end
+        elseif Core.IsValidObj(rowGrid) then
+            local col = 3
+            pcall(function()
+                if Core.IsValidObj(entry.WBP_CheckBox) and Core.IsValidObj(entry.WBP_CheckBox.Slot) then
+                    col = (tonumber(entry.WBP_CheckBox.Slot.Column) or 2) + 1
+                end
+            end)
+            local s = rowGrid:AddChildToGrid(widget, 0, col)
+            if Core.IsValidObj(s) then
+                pcall(function() s:SetPadding({ Left = padLeft or 4.0, Top = 2.0, Right = padRight or 4.0, Bottom = 2.0 }); s:SetVerticalAlignment(2) end)
+            end
+        end
+    end
 
     local outer = Core.GetWidgetOuter(entry)
     local mKey = isPlayerRow and ("player:" .. titleStr) or titleStr
@@ -1085,7 +1186,7 @@ local function EnhanceMapObjectEntry(entry, pc, isPlayerRow)
     -- (c) For Player rows (whose native WBP_CheckBox is hidden), inject our own toggle checkbox
     if isPlayerRow then
         local isOn = (State.playerEnabled[titleStr] == true)
-        local chkBox, chkBtn, chkFill, chkTxt = CreateOverlayButton(
+        local chkBox, _, chkFill, chkTxt = CreateOverlayButton(
             entry, pc, outer, isOn and "X" or "", isOn and UI_COLORS.CheckOn or UI_COLORS.CheckOff, 22.0, 22.0,
             function()
                 State.playerEnabled[titleStr] = not (State.playerEnabled[titleStr] == true)
@@ -1097,10 +1198,7 @@ local function EnhanceMapObjectEntry(entry, pc, isPlayerRow)
             end
         )
         if Core.IsValidObj(chkBox) then
-            local cs = rowHBox:AddChildToHorizontalBox(chkBox)
-            if Core.IsValidObj(cs) then
-                pcall(function() cs:SetPadding({ Left = 4.0, Top = 2.0, Right = 4.0, Bottom = 2.0 }); cs:SetVerticalAlignment(2) end)
-            end
+            AddToRow(chkBox, 4.0, 4.0)
         end
     end
 
@@ -1115,10 +1213,7 @@ local function EnhanceMapObjectEntry(entry, pc, isPlayerRow)
         end)
     end)
     if Core.IsValidObj(swBox) then
-        local ss = rowHBox:AddChildToHorizontalBox(swBox)
-        if Core.IsValidObj(ss) then
-            pcall(function() ss:SetPadding({ Left = 6.0, Top = 2.0, Right = 4.0, Bottom = 2.0 }); ss:SetVerticalAlignment(2) end)
-        end
+        AddToRow(swBox, 6.0, 4.0)
         EnhancedEntries[addr] = { SwatchBtn = swBtn, SwatchFill = swFill, Key = mKey }
     end
 end
