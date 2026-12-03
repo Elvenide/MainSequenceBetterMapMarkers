@@ -1054,8 +1054,14 @@ local function ResolveHudMarkerName(marker)
         pcall(function()
             local a = marker.Actor
             if Core.IsValidObj(a) then
-                DumpClassSchemaOnce("BP_PinnedHUDActor", a:GetClass())
-                if a.GetSimulationObject then tryObj(a:GetSimulationObject()) end
+                -- Check BP_PinnedHUDActor:GetScanItem() for asteroid ore descriptor (e.g. "Nickel Ore")
+                if a.GetScanItem then
+                    local outItem = {}
+                    pcall(function() a:GetScanItem(outItem) end)
+                    local itemObj = outItem.Item or outItem[1]
+                    if Core.IsValidObj(itemObj) then tryObj(itemObj) end
+                end
+                if not name and a.GetSimulationObject then tryObj(a:GetSimulationObject()) end
                 for _, refProp in ipairs({ "SimulationObject", "SaveableObject", "Saveable Object", "TargetObject", "DMSObject", "Object", "Target", "Station", "Ship" }) do
                     if name then break end
                     local okR, ref = pcall(function() return a[refProp] end)
@@ -1252,47 +1258,68 @@ local function TintMarkerContentCard(mcw, rgb)
     pcall(walk, mcw, 0)
 end
 
--- Ultra-lightweight per-frame position sync called from SetOffscreenRotation:
--- Early-outs immediately if rotation angle hasn't changed by >0.5 deg -> zero property lookups, full 120 FPS!
-local function SyncNameWidgetPositionOnly(marker, degVal)
-    local cached = TrackedHudMarkers[marker:GetAddress()]
-    if not cached then return end
-    local nameW = cached.NameWidget
-    if not nameW or not nameW:IsValid() then return end
-    if marker.OnScreen ~= false then
-        if cached.LastVis ~= 1 then
-            cached.LastVis = 1
-            nameW:SetVisibility(1)
-        end
-        return
-    end
-    if cached.LastVis ~= 3 then
-        cached.LastVis = 3
-        nameW:SetVisibility(3)
-    end
-    if type(degVal) == "number" then
-        if cached.LastDeg ~= nil and math.abs(degVal - cached.LastDeg) < 0.5 then
-            return
-        end
-        cached.LastDeg = degVal
-    end
-    local dt = cached.DistanceText
-    if not dt or not dt:IsValid() then
-        dt = marker.DistanceText
-        cached.DistanceText = dt
-        if not dt or not dt:IsValid() then return end
-    end
-    local rt = dt.RenderTransform
-    if rt and rt.Translation then
-        local tx, ty = rt.Translation.X, rt.Translation.Y
-        if type(tx) == "number" and type(ty) == "number" then
-            if cached.LastTx == nil or math.abs(tx - cached.LastTx) > 0.5 or math.abs(ty - cached.LastTy) > 0.5 then
-                cached.LastTx, cached.LastTy = tx, ty
-                local dy = (ty < 0.0) and -16.0 or 16.0
-                nameW:SetRenderTranslation({ X = tx, Y = ty + dy })
+-- Lightweight 50ms timer for off-screen NameWidget alignment (ZERO per-frame RegisterHook crossings -> full 120 FPS!)
+local OffscreenLabelLoopActive = false
+
+local function SyncAllOffscreenNameWidgets()
+    local anyValid = false
+    for addr, cached in pairs(TrackedHudMarkers) do
+        local marker = cached and cached.Widget or nil
+        if not marker or not marker:IsValid() then
+            TrackedHudMarkers[addr] = nil
+        else
+            anyValid = true
+            local nameW = cached.NameWidget
+            if nameW and nameW:IsValid() then
+                if marker.OnScreen ~= false then
+                    if cached.LastVis ~= 1 then
+                        cached.LastVis = 1
+                        pcall(nameW.SetVisibility, nameW, 1)
+                    end
+                else
+                    if cached.LastVis ~= 3 then
+                        cached.LastVis = 3
+                        pcall(nameW.SetVisibility, nameW, 3)
+                    end
+                    local dt = cached.DistanceText
+                    if not dt or not dt:IsValid() then
+                        dt = marker.DistanceText
+                        cached.DistanceText = dt
+                    end
+                    if dt and dt:IsValid() then
+                        pcall(function()
+                            local rt = dt.RenderTransform
+                            if rt and rt.Translation then
+                                local tx, ty = rt.Translation.X, rt.Translation.Y
+                                if type(tx) == "number" and type(ty) == "number" then
+                                    if cached.LastTx == nil or math.abs(tx - cached.LastTx) > 0.5 or math.abs(ty - cached.LastTy) > 0.5 then
+                                        cached.LastTx, cached.LastTy = tx, ty
+                                        local dy = (ty < 0.0) and -16.0 or 16.0
+                                        nameW:SetRenderTranslation({ X = tx, Y = ty + dy })
+                                    end
+                                end
+                            end
+                        end)
+                    end
+                end
             end
         end
     end
+    return anyValid
+end
+
+local function EnsureOffscreenLabelLoop()
+    if OffscreenLabelLoopActive then return end
+    OffscreenLabelLoopActive = true
+    local function TickLabels()
+        local ok, keep = pcall(SyncAllOffscreenNameWidgets)
+        if ok and keep then
+            ExecuteInGameThreadWithDelay(50, TickLabels)
+        else
+            OffscreenLabelLoopActive = false
+        end
+    end
+    ExecuteInGameThreadWithDelay(50, TickLabels)
 end
 
 local function ApplyStylingToBuiltinHudMarker(marker, forceRestyle)
@@ -1412,6 +1439,7 @@ local function ApplyStylingToBuiltinHudMarker(marker, forceRestyle)
         end
 
         if Core.IsValidObj(nameW) then
+            EnsureOffscreenLabelLoop()
             if cached.LastNameText ~= mName then
                 cached.LastNameText = mName
                 SetWidgetTextSafe(nameW, mName)
@@ -1971,30 +1999,27 @@ local function NavigateWorldMapToLocation(wx, wy, wz)
                 local mv = mp.MapView
                 local curLoc = mp.K2_GetActorLocation and mp:K2_GetActorLocation() or { X = 0, Y = 0, Z = 0 }
 
-                -- Update C++ UDMSMapView's ViewLocation IN-PLACE (handles both FVector and Q16.16 FFPVector!)
-                -- so panning (AddCameraOffset) and zooming (AddZoom) start from the waypoint and NEVER snap back!
+                -- EXACT verified formula from UDMSMapView::SnapViewToObject:
+                -- ViewLocation (Q16.16 FFPVector) = (TargetWorld_cm - UnscaledOffset_cm) * 0.01 (meters relative to CenterChunk!)
                 local vlInfo = "none"
                 if Core.IsValidObj(mv) and mv.ViewLocation ~= nil then
                     pcall(function()
+                        local unscaled = mv.GetUnscaledOffset and mv:GetUnscaledOffset() or nil
+                        local ox = (unscaled and tonumber(unscaled.X)) or 0.0
+                        local oy = (unscaled and tonumber(unscaled.Y)) or 0.0
+                        local oz = (unscaled and tonumber(unscaled.Z)) or 0.0
+                        local vlX = (targetWX - ox) * 0.01
+                        local vlY = (targetWY - oy) * 0.01
+                        local vlZ = (targetWZ - oz) * 0.01
                         local vl = mv.ViewLocation
                         if type(vl.X) == "number" then
-                            -- Plain FVector: auto-detect whether ViewLocation is in world cm (~targetWX), meters (~targetWX*0.01), or map units (~targetWX*scale)
-                            local ratio = (math.abs(targetWX) > 100.0) and (math.abs(vl.X) / math.abs(targetWX)) or 1.0
-                            local uScale = (ratio > 0.5) and 1.0 or ((ratio > 0.005 and math.abs(ratio - 0.01) < 0.005) and 0.01 or scale)
-                            vlInfo = string.format("FVec(old=%.1f,%.1f,%.1f uScale=%.4f)", vl.X, vl.Y, vl.Z, uScale)
-                            vl.X = targetWX * uScale
-                            vl.Y = targetWY * uScale
-                            vl.Z = targetWZ * uScale
+                            vl.X, vl.Y, vl.Z = vlX, vlY, vlZ
                         else
-                            -- Q16.16 FFPVector { X={Value}, Y={Value}, Z={Value} }
-                            local vx, vy, vz = Core.GetFPVector(vl)
-                            local ratio = (math.abs(targetWX) > 100.0) and (math.abs(vx) / math.abs(targetWX)) or 1.0
-                            local uScale = (ratio > 0.5) and 1.0 or ((ratio > 0.005 and math.abs(ratio - 0.01) < 0.005) and 0.01 or scale)
-                            vlInfo = string.format("FFPVec(old=%.1f,%.1f,%.1f uScale=%.4f)", vx, vy, vz, uScale)
-                            vl.X.Value = math.floor(targetWX * uScale * 65536.0 + 0.5)
-                            vl.Y.Value = math.floor(targetWY * uScale * 65536.0 + 0.5)
-                            vl.Z.Value = math.floor(targetWZ * uScale * 65536.0 + 0.5)
+                            vl.X.Value = math.floor(vlX * 65536.0 + 0.5)
+                            vl.Y.Value = math.floor(vlY * 65536.0 + 0.5)
+                            vl.Z.Value = math.floor(vlZ * 65536.0 + 0.5)
                         end
+                        vlInfo = string.format("(%.1f,%.1f,%.1f)", vlX, vlY, vlZ)
                     end)
                 end
 
@@ -2445,7 +2470,7 @@ function Feature.RegisterHooks()
         end
     )
 
-    -- 3. Native WBP_MapMarkers_C:RefreshList (0ms same-frame attach so native checkbox clicks never flicker/pop-in!)
+    -- 3. Native WBP_MapMarkers_C:RefreshList (single clean pass; re-attaches cached CustomBox without recreating children!)
     Core.TryRegisterHook(
         "BMM_MapMarkers_RefreshList",
         "/Game/Blueprints/Widgets/Display/WBP_MapMarkers.WBP_MapMarkers_C:RefreshList",
@@ -2456,34 +2481,6 @@ function Feature.RegisterHooks()
                 if Core.IsValidObj(panel) then
                     pcall(EnhanceMapMarkersPanel, panel)
                 end
-            end)
-        end
-    )
-
-    -- 3b. Direct hook on WBP_MapObjectEntry_C:SetObject (0ms same-frame so rows get enhanced immediately without staggered pop-in)
-    Core.TryRegisterHook(
-        "BMM_MapObjectEntry_SetObject",
-        "/Game/Blueprints/Widgets/HUDs/Map/WBP_MapObjectEntry.WBP_MapObjectEntry_C:SetObject",
-        function(Context)
-            local entry = Context:get()
-            if not Core.IsValidObj(entry) then return end
-            ExecuteInGameThread(function()
-                if not Core.IsValidObj(entry) then return end
-                local pc = Core.GetLocalPlayerController()
-                if not Core.IsValidObj(pc) then return end
-                local isPlayerRow = false
-                pcall(function()
-                    if Core.IsValidObj(entry.WBP_CheckBox) then
-                        local vis = entry.WBP_CheckBox:GetVisibility()
-                        if vis == 1 or vis == 2 then isPlayerRow = true end
-                    end
-                    local so = entry["Saveable Object"]
-                    if Core.IsValidObj(so) then
-                        local soCls = SafeStr(so:GetClass():GetFName()):lower()
-                        if soCls:find("player", 1, true) then isPlayerRow = true end
-                    end
-                end)
-                pcall(EnhanceMapObjectEntry, entry, pc, isPlayerRow)
             end)
         end
     )
@@ -2595,25 +2592,8 @@ function Feature.RegisterHooks()
         end
     )
 
-    -- 4. Native WBP_HUDMarker_C hooks:
-    --    - SetOffscreenRotation runs EVERY FRAME -> pass DegreesParam so SyncNameWidgetPositionOnly early-outs if angle unchanged (<0.5 deg)!
-    --    - SetOnScreen & Construct run rarely -> run full ApplyStylingToBuiltinHudMarker (tint card + attach NameWidget once)
-    Core.TryRegisterHook(
-        "BMM_HUDMarker_SetOffscreenRot",
-        "/Game/Blueprints/Widgets/HUDs/WBP_HUDMarker.WBP_HUDMarker_C:SetOffscreenRotation",
-        function(Context, DegreesParam)
-            local marker = Context:get()
-            if marker and marker:IsValid() then
-                local deg = nil
-                if DegreesParam and DegreesParam.get then
-                    deg = DegreesParam:get()
-                elseif type(DegreesParam) == "number" then
-                    deg = DegreesParam
-                end
-                SyncNameWidgetPositionOnly(marker, deg)
-            end
-        end
-    )
+    -- 4. Native WBP_HUDMarker_C hooks (ZERO per-frame SetOffscreenRotation hook -> full 120 FPS!):
+    --    Only hook rare SetOnScreen & Construct events; 50ms timer syncs off-screen NameWidget offsets cleanly!
     for _, spec in ipairs({
         { "BMM_HUDMarker_SetOnScreen", "/Game/Blueprints/Widgets/HUDs/WBP_HUDMarker.WBP_HUDMarker_C:SetOnScreen" },
         { "BMM_HUDMarker_Construct",   "/Game/Blueprints/Widgets/HUDs/WBP_HUDMarker.WBP_HUDMarker_C:Construct" },
