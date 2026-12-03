@@ -3,7 +3,7 @@
 
 local Core = {}
 
-Core.VERSION = "0.1.10"
+Core.VERSION = "0.1.11"
 
 -- Shared Unreal Engine UMG enum constants (replaces magic integer literals across features)
 Core.VIS = {
@@ -529,7 +529,7 @@ end
 
 local VerifiedHooksThisMap = {} -- hookKey -> true (cleared on DispatchMapLoad for /Game/ Blueprint hooks)
 
-function Core.TryRegisterHook(hookKey, ufuncPath, callbackFn)
+function Core.TryRegisterHook(hookKey, ufuncPath, callbackFn, postCallbackFn)
     local isBP = (type(ufuncPath) == "string" and ufuncPath:sub(1, 6) == "/Game/")
     if RegisteredHookAddresses[hookKey] and (not isBP or VerifiedHooksThisMap[hookKey]) then
         return true
@@ -542,7 +542,7 @@ function Core.TryRegisterHook(hookKey, ufuncPath, callbackFn)
         VerifiedHooksThisMap[hookKey] = true
         return true
     end
-    local ok = pcall(RegisterHook, ufuncPath, callbackFn)
+    local ok = (type(postCallbackFn) == "function") and pcall(RegisterHook, ufuncPath, callbackFn or function() end, postCallbackFn) or pcall(RegisterHook, ufuncPath, callbackFn)
     if ok then
         RegisteredHookAddresses[hookKey] = addr
         VerifiedHooksThisMap[hookKey] = true

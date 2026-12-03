@@ -20,21 +20,30 @@ local DEFAULT_WAYPOINT_KEY = "J"
 local WAYPOINT_MAPPING     = "BMM_CreateWaypoint"
 
 local PATHS = {
-    WindowBaseClass     = "/Game/Blueprints/Widgets/Basic/WBP_WindowBase.WBP_WindowBase_C",
-    WBPTextClass        = "/Game/Blueprints/Widgets/Basic/WBP_Text.WBP_Text_C",
-    WBPButtonClass      = "/Game/Blueprints/Widgets/Basic/WBP_Button.WBP_Button_C",
-    WBPTextInputClass   = "/Game/Blueprints/Widgets/Basic/WBP_TextInput.WBP_TextInput_C",
-    ColourPalettesClass = "/Game/Blueprints/Widgets/Display/WBP_ColourPalettes.WBP_ColourPalettes_C",
-    MapMarkersClass     = "/Game/Blueprints/Widgets/Display/WBP_MapMarkers.WBP_MapMarkers_C",
-    MapObjectEntryClass = "/Game/Blueprints/Widgets/HUDs/Map/WBP_MapObjectEntry.WBP_MapObjectEntry_C",
-    HUDMarkerClass      = "/Game/Blueprints/Widgets/HUDs/WBP_HUDMarker.WBP_HUDMarker_C",
-    BorderClass         = "/Script/UMG.Border",
-    CanvasPanelClass    = "/Script/UMG.CanvasPanel",
-    HorizontalBoxClass  = "/Script/UMG.HorizontalBox",
-    VerticalBoxClass    = "/Script/UMG.VerticalBox",
-    SizeBoxClass        = "/Script/UMG.SizeBox",
-    OverlayClass        = "/Script/UMG.Overlay",
-    ImageClass          = "/Script/UMG.Image",
+    WindowBaseClass       = "/Game/Blueprints/Widgets/Basic/WBP_WindowBase.WBP_WindowBase_C",
+    WBPTextClass          = "/Game/Blueprints/Widgets/Basic/WBP_Text.WBP_Text_C",
+    WBPButtonClass        = "/Game/Blueprints/Widgets/Basic/WBP_Button.WBP_Button_C",
+    WBPTextInputClass     = "/Game/Blueprints/Widgets/Basic/WBP_TextInput.WBP_TextInput_C",
+    ColourPalettesClass   = "/Game/Blueprints/Widgets/Display/WBP_ColourPalettes.WBP_ColourPalettes_C",
+    MapMarkersClass       = "/Game/Blueprints/Widgets/Display/WBP_MapMarkers.WBP_MapMarkers_C",
+    MapObjectEntryClass   = "/Game/Blueprints/Widgets/HUDs/Map/WBP_MapObjectEntry.WBP_MapObjectEntry_C",
+    HUDMarkerClass        = "/Game/Blueprints/Widgets/HUDs/WBP_HUDMarker.WBP_HUDMarker_C",
+    HUDMarkerManagerClass = "/Game/Blueprints/Widgets/HUDs/WBP_HUDMarkerManager.WBP_HUDMarkerManager_C",
+    MarkerDefaultPinClass = "/Game/Blueprints/Widgets/HUDs/WBP_Marker_DefaultPin.WBP_Marker_DefaultPin_C",
+    PinnedHUDActorClass   = "/Game/Blueprints/Player/BP_PinnedHUDActor.BP_PinnedHUDActor_C",
+    MapPawnClass          = "/Game/Blueprints/Player/Map/BP_MapPawn.BP_MapPawn_C",
+    PaletteIconTex        = "/Game/Materials/Icons/UI/T_UI_ColourPallete.T_UI_ColourPallete",
+    EditIconTex           = "/Game/Materials/UI_Textures/T_UI_Edit.T_UI_Edit",
+    OffscreenArrowTex     = "/Game/Materials/UI_Textures/T_UI_OffscreenHUDArrow.T_UI_OffscreenHUDArrow",
+    GameplayStaticsCDO    = "/Script/Engine.Default__GameplayStatics",
+    ActorClass            = "/Script/Engine.Actor",
+    BorderClass           = "/Script/UMG.Border",
+    CanvasPanelClass      = "/Script/UMG.CanvasPanel",
+    HorizontalBoxClass    = "/Script/UMG.HorizontalBox",
+    VerticalBoxClass      = "/Script/UMG.VerticalBox",
+    SizeBoxClass          = "/Script/UMG.SizeBox",
+    OverlayClass          = "/Script/UMG.Overlay",
+    ImageClass            = "/Script/UMG.Image",
 }
 
 local DEFAULT_COLOR = { R = 0.42, G = 0.80, B = 1.00 }
@@ -386,6 +395,112 @@ local function CreateOverlayButton(parentWin, pc, outer, labelStr, bgColor, widt
         end)
     end
     return box, btn, fillBorder, txtWidget
+end
+
+local CachedPaletteIconTex = nil
+local CachedEditIconTex = nil
+
+local function GetPaletteIconTexture()
+    if Core.IsValidObj(CachedPaletteIconTex) then return CachedPaletteIconTex end
+    pcall(function()
+        CachedPaletteIconTex = StaticFindObject(PATHS.PaletteIconTex)
+        if not Core.IsValidObj(CachedPaletteIconTex) and LoadAsset then
+            CachedPaletteIconTex = LoadAsset(PATHS.PaletteIconTex)
+        end
+    end)
+    return CachedPaletteIconTex
+end
+
+local function GetEditIconTexture()
+    if Core.IsValidObj(CachedEditIconTex) then return CachedEditIconTex end
+    pcall(function()
+        CachedEditIconTex = StaticFindObject(PATHS.EditIconTex)
+        if not Core.IsValidObj(CachedEditIconTex) and LoadAsset then
+            CachedEditIconTex = LoadAsset(PATHS.EditIconTex)
+        end
+    end)
+    return CachedEditIconTex
+end
+
+-- Creates a clickable button rendering one of Main Sequence's native UI icon textures (T_UI_ColourPallete / T_UI_Edit)
+-- cleanly tinted to tintColor, with no boxy background behind the icon.
+local function CreateNativeIconButton(parentWin, pc, outer, iconTex, tintColor, sizePx, onClick)
+    local box = Core.CreateRawWidget(PATHS.SizeBoxClass, outer)
+    local ov = Core.CreateRawWidget(PATHS.OverlayClass, outer)
+    local btn = Core.CreateUserWidget(PATHS.WBPButtonClass, parentWin, pc)
+    local img = Core.CreateRawWidget(PATHS.ImageClass, outer)
+    if not (Core.IsValidObj(box) and Core.IsValidObj(ov) and Core.IsValidObj(btn) and Core.IsValidObj(img)) then
+        return nil, nil, nil
+    end
+    local sz = sizePx or 24.0
+    pcall(function()
+        box:SetWidthOverride(sz)
+        box:SetHeightOverride(sz)
+        -- Keep WBP_Button hit-testable while visually transparent so only the crisp native icon draws
+        if btn.SetRenderOpacity then btn:SetRenderOpacity(0.01) end
+    end)
+    local bSlot = ov:AddChildToOverlay(btn)
+    if Core.IsValidObj(bSlot) then
+        pcall(function() bSlot:SetHorizontalAlignment(0); bSlot:SetVerticalAlignment(0) end)
+    end
+    pcall(function()
+        img:SetVisibility(3) -- HitTestInvisible
+        if Core.IsValidObj(iconTex) and img.SetBrushFromTexture then
+            img:SetBrushFromTexture(iconTex, false)
+        end
+        if tintColor and img.SetColorAndOpacity then
+            img:SetColorAndOpacity(MakeLinearColor(tintColor, 1.0))
+        end
+    end)
+    local iSlot = ov:AddChildToOverlay(img)
+    if Core.IsValidObj(iSlot) then
+        pcall(function()
+            iSlot:SetHorizontalAlignment(0)
+            iSlot:SetVerticalAlignment(0)
+        end)
+    end
+    box:AddChild(ov)
+    if type(onClick) == "function" then
+        Core.RegisterWBPButtonClick(btn, function()
+            ExecuteInGameThreadWithDelay(10, onClick)
+        end)
+    end
+    return box, btn, img
+end
+
+local DumpedSchemas = {}
+
+local function DumpClassSchemaOnce(tag, cls)
+    if DumpedSchemas[tag] or not Core.IsValidObj(cls) then return end
+    DumpedSchemas[tag] = true
+    pcall(function()
+        local props, funcs = {}, {}
+        if cls.ForEachProperty then
+            cls:ForEachProperty(function(p)
+                local pn = SafeStr(p:GetFName())
+                local pt = SafeStr(p:GetClass():GetFName())
+                if pn ~= "" then props[#props + 1] = pn .. ":" .. pt end
+            end)
+        end
+        if cls.ForEachFunction then
+            cls:ForEachFunction(function(fn)
+                local fnName = SafeStr(fn:GetFName())
+                if fnName ~= "" and not fnName:find("ExecuteUbergraph", 1, true) then
+                    local params = {}
+                    if fn.ForEachProperty then
+                        fn:ForEachProperty(function(pp)
+                            local ppn = SafeStr(pp:GetFName())
+                            local ppt = SafeStr(pp:GetClass():GetFName())
+                            if ppn ~= "" then params[#params + 1] = ppn .. ":" .. ppt end
+                        end)
+                    end
+                    funcs[#funcs + 1] = fnName .. "(" .. table.concat(params, ",") .. ")"
+                end
+            end)
+        end
+        Core.Log("[BetterMapMarkers] SCHEMA " .. tag .. " props=[" .. table.concat(props, ", ") .. "]")
+        Core.Log("[BetterMapMarkers] SCHEMA " .. tag .. " funcs=[" .. table.concat(funcs, "; ") .. "]")
+    end)
 end
 
 local ColourDiagLogged = false
@@ -748,6 +863,34 @@ local function ExtractTextFromWBPText(w)
     return NormalizeKey(res)
 end
 
+local function IsValidMarkerLabel(s)
+    if type(s) ~= "string" then return false end
+    local trimmed = NormalizeKey(s)
+    if trimmed == "" then return false end
+    local low = trimmed:lower()
+    if low == "unspecified" or low == "none" or low == "text block" or low == "default" then return false end
+    if trimmed:match("^%d+%.?%d*%s*[kKmM]+$") then return false end
+    if trimmed:find("/Game/", 1, true) or trimmed:find("/Script/", 1, true) then return false end
+    return true
+end
+
+local function SetWidgetTextSafe(w, textStr)
+    if not Core.IsValidObj(w) then return false end
+    local okSet = false
+    pcall(function()
+        local ft = Core.MakeText(textStr)
+        if Core.IsValidObj(w.TextBlock) and w.TextBlock.SetText then
+            w.TextBlock:SetText(ft)
+            okSet = true
+        end
+        if w.SetText then
+            w:SetText(ft)
+            okSet = true
+        end
+    end)
+    return okSet
+end
+
 local function ResolveHudMarkerName(marker)
     if not Core.IsValidObj(marker) then return nil end
     local name = nil
@@ -758,45 +901,76 @@ local function ResolveHudMarkerName(marker)
             local bp = obj.Blueprint
             if bp ~= nil then
                 local bpName = SafeStr(bp.DisplayName)
-                if bpName ~= "" then name = bpName end
+                if IsValidMarkerLabel(bpName) then name = NormalizeKey(bpName) end
             end
         end)
         if not name and StationData.GetStationDisplayName then
             pcall(function()
                 local sn = StationData.GetStationDisplayName(obj)
-                if type(sn) == "string" and sn ~= "" and sn ~= "Station" then name = sn end
+                if type(sn) == "string" and IsValidMarkerLabel(sn) and sn ~= "Station" then name = NormalizeKey(sn) end
             end)
         end
         if not name then
             pcall(function()
-                for _, prop in ipairs({ "DisplayName", "Name", "ShipName", "StationName", "PlayerName" }) do
-                    local v = SafeStr(obj[prop])
-                    if v ~= "" then name = v break end
+                for _, prop in ipairs({ "DisplayName", "Title", "MarkerName", "PinName", "ObjectName", "ShipName", "StationName", "PlayerName", "Name", "Label" }) do
+                    local okP, val = pcall(function() return obj[prop] end)
+                    if okP and val ~= nil then
+                        local v = SafeStr(val)
+                        if IsValidMarkerLabel(v) then name = NormalizeKey(v) break end
+                    end
                 end
             end)
         end
     end
 
     pcall(function() tryObj(marker.DMSObject) end)
+
     if not name then
         pcall(function()
             local a = marker.Actor
             if Core.IsValidObj(a) then
+                DumpClassSchemaOnce("BP_PinnedHUDActor", a:GetClass())
                 if a.GetSimulationObject then tryObj(a:GetSimulationObject()) end
-                if not name and a.SimulationObject then tryObj(a.SimulationObject) end
+                for _, refProp in ipairs({ "SimulationObject", "SaveableObject", "Saveable Object", "TargetObject", "DMSObject", "Object", "Target", "Station", "Ship" }) do
+                    if name then break end
+                    local okR, ref = pcall(function() return a[refProp] end)
+                    if okR and Core.IsValidObj(ref) then tryObj(ref) end
+                end
                 if not name then tryObj(a) end
+                -- Generic reflection sweep on BP_PinnedHUDActor_C properties (UObject refs or text/string labels)
+                if not name and a:GetClass().ForEachProperty then
+                    a:GetClass():ForEachProperty(function(prop)
+                        if name then return end
+                        local pn = SafeStr(prop:GetFName())
+                        local pt = SafeStr(prop:GetClass():GetFName())
+                        if pt == "ObjectProperty" or pt == "SoftObjectProperty" then
+                            local okV, v = pcall(function() return a[pn] end)
+                            if okV and Core.IsValidObj(v) and v:GetAddress() ~= a:GetAddress() then
+                                tryObj(v)
+                            end
+                        elseif pt == "TextProperty" or pt == "StrProperty" then
+                            local okV, v = pcall(function() return a[pn] end)
+                            if okV and v ~= nil then
+                                local s = SafeStr(v)
+                                if IsValidMarkerLabel(s) then name = NormalizeKey(s) end
+                            end
+                        end
+                    end)
+                end
             end
         end)
     end
+
     if not name then
         pcall(function()
             local mcw = marker.MarkerContentWidget
             if Core.IsValidObj(mcw) then
+                DumpClassSchemaOnce("MarkerContentWidget", mcw:GetClass())
                 local function findFirstLabel(w, depth)
                     if name or depth > 6 or not Core.IsValidObj(w) then return end
                     local txt = ExtractTextFromWBPText(w)
-                    if txt ~= "" and not txt:match("^%d+%.?%d*%s*[kKmM]+$") then
-                        name = txt
+                    if IsValidMarkerLabel(txt) then
+                        name = NormalizeKey(txt)
                         return
                     end
                     if w.GetRootWidget then
@@ -817,6 +991,54 @@ local function ResolveHudMarkerName(marker)
             end
         end)
     end
+
+    -- Spatial fallback: match BP_PinnedHUDActor location to known Stations / Ships within 500m
+    if not name then
+        pcall(function()
+            local loc = nil
+            if Core.IsValidObj(marker.Actor) and marker.Actor.K2_GetActorLocation then
+                loc = marker.Actor:K2_GetActorLocation()
+            elseif marker.GetLocation then
+                loc = marker:GetLocation()
+            end
+            if loc and type(loc.X) == "number" then
+                local bestName, bestDistSq = nil, 50000.0 * 50000.0
+                local function checkCandidate(cName, cx, cy, cz)
+                    if not IsValidMarkerLabel(cName) or type(cx) ~= "number" then return end
+                    local dx, dy, dz = cx - loc.X, cy - loc.Y, cz - loc.Z
+                    local d2 = dx * dx + dy * dy + dz * dz
+                    if d2 < bestDistSq then
+                        bestDistSq = d2
+                        bestName = NormalizeKey(cName)
+                    end
+                end
+                if StationData.GetAllStations then
+                    local stations = StationData.GetAllStations()
+                    if stations then
+                        for _, st in ipairs(stations) do
+                            if st and st.name and st.x then checkCandidate(st.name, st.x, st.y, st.z) end
+                        end
+                    end
+                end
+                local okAll, ships = pcall(FindAllOf, "DMSShip")
+                if okAll and ships then
+                    for _, sh in ipairs(ships) do
+                        if Core.IsValidObj(sh) and sh.K2_GetActorLocation then
+                            local sl = sh:K2_GetActorLocation()
+                            local sn = nil
+                            pcall(function()
+                                if sh.Blueprint ~= nil then sn = SafeStr(sh.Blueprint.DisplayName) end
+                                if not IsValidMarkerLabel(sn) then sn = SafeStr(sh.DisplayName or sh.Name) end
+                            end)
+                            if sl and sn then checkCandidate(sn, sl.X, sl.Y, sl.Z) end
+                        end
+                    end
+                end
+                if bestName then name = bestName end
+            end
+        end)
+    end
+
     return name and NormalizeKey(name) or nil
 end
 
@@ -826,10 +1048,16 @@ local function ApplyStylingToBuiltinHudMarker(marker)
     if not Core.IsValidObj(marker) then return end
     local addr = marker:GetAddress()
     local cached = TrackedHudMarkers[addr]
-    local mName = (cached and cached.Name) or ResolveHudMarkerName(marker)
-    TrackedHudMarkers[addr] = { Widget = marker, Name = mName }
+    local mName = (cached and IsValidMarkerLabel(cached.Name) and cached.Name) or ResolveHudMarkerName(marker)
+    if cached then
+        cached.Widget = marker
+        if IsValidMarkerLabel(mName) then cached.Name = mName end
+    else
+        TrackedHudMarkers[addr] = { Widget = marker, Name = IsValidMarkerLabel(mName) and mName or nil }
+        cached = TrackedHudMarkers[addr]
+    end
 
-    -- Capture vanilla OffscreenArrowTexture once from OffscreenArrowTexture or OffscreenIndicator.Brush.ResourceObject
+    -- Capture vanilla OffscreenArrowTexture once
     if not Core.IsValidObj(CachedArrowTexture) then
         pcall(function()
             if Core.IsValidObj(marker.OffscreenArrowTexture) then
@@ -843,26 +1071,36 @@ local function ApplyStylingToBuiltinHudMarker(marker)
 
     if not HudMarkerDiagLogged then
         HudMarkerDiagLogged = true
+        DumpClassSchemaOnce("WBP_HUDMarker", marker:GetClass())
         local dmsCls = Core.IsValidObj(marker.DMSObject) and SafeStr(marker.DMSObject:GetClass():GetFName()) or "nil"
         local actCls = Core.IsValidObj(marker.Actor) and SafeStr(marker.Actor:GetClass():GetFName()) or "nil"
-        Core.Log(string.format("[BetterMapMarkers] HUDMarker diag: name='%s' dms=%s actor=%s onScreen=%s hasTex=%s",
-            tostring(mName), dmsCls, actCls, tostring(marker.OnScreen), tostring(Core.IsValidObj(CachedArrowTexture))))
+        local dtCls = Core.IsValidObj(marker.DistanceText) and SafeStr(marker.DistanceText:GetClass():GetFName()) or "nil"
+        local dtTxt = Core.IsValidObj(marker.DistanceText) and ExtractTextFromWBPText(marker.DistanceText) or ""
+        Core.Log(string.format("[BetterMapMarkers] HUDMarker diag: name='%s' dms=%s actor=%s onScreen=%s dtCls=%s dtTxt='%s'",
+            tostring(mName), dmsCls, actCls, tostring(marker.OnScreen), dtCls, dtTxt))
     end
 
-    if not mName or mName == "" then return end
+    if not IsValidMarkerLabel(mName) then return end
 
-    -- 1. Apply custom colour if user set one for this marker
-    local customCol = State.colors[mName]
+    -- 1. Apply custom colour (either CustomColor on our native waypoint/player markers, or State.colors[mName])
+    local customCol = (cached and cached.CustomColor) or State.colors[mName]
     if customCol then
         local lc = MakeLinearColor(customCol, 1.0)
         pcall(function()
             if marker["Set Colour"] then
                 marker["Set Colour"](marker, lc)
-            else
-                marker.Colour = lc
             end
+            marker.Colour = lc
             if Core.IsValidObj(marker.OffscreenIndicator) and marker.OffscreenIndicator.SetColorAndOpacity then
                 marker.OffscreenIndicator:SetColorAndOpacity(lc)
+            end
+            local mcw = marker.MarkerContentWidget
+            if Core.IsValidObj(mcw) then
+                if mcw["Set Colour"] then mcw["Set Colour"](mcw, lc)
+                elseif mcw.SetColour then mcw:SetColour(lc)
+                elseif mcw.SetColor then mcw:SetColor(lc)
+                elseif mcw.SetColorAndOpacity then mcw:SetColorAndOpacity(lc) end
+                pcall(function() mcw.Colour = lc end)
             end
         end)
     end
@@ -873,12 +1111,7 @@ local function ApplyStylingToBuiltinHudMarker(marker)
             local dt = marker.DistanceText
             local curTxt = ExtractTextFromWBPText(dt)
             if curTxt ~= "" and not curTxt:find(mName, 1, true) then
-                local newTxt = curTxt .. "\n" .. mName
-                if dt.SetText then
-                    dt:SetText(Core.MakeText(newTxt))
-                elseif Core.IsValidObj(dt.TextBlock) and dt.TextBlock.SetText then
-                    dt.TextBlock:SetText(Core.MakeText(newTxt))
-                end
+                SetWidgetTextSafe(dt, curTxt .. "\n" .. mName)
             end
         end
     end)
@@ -901,261 +1134,360 @@ RefreshAllBuiltinHudMarkers = function()
 end
 
 --------------------------------------------------------------------------------
--- (c) & (d) HUD Overlay for Live Player Markers & Custom Waypoints
+-- (c) & (d) ACTUAL Native HUD Marker System (WBP_HUDMarkerManager_C + BP_PinnedHUDActor_C)
+-- 100% Save-Safe: transient client-only actors destroyed on toggle-off / OnMapLoad.
 --------------------------------------------------------------------------------
 
-local HudOverlayRoot = nil
-local HudOverlayCanvas = nil
-local HudMarkerPool = {}
-local HudOverlayPollActive = false
+local ActiveNativeMarkers = {} -- key -> { Actor, Marker, Name, Color, IsPlayer, PlayerName }
+local PlayerTrackerPollActive = false
 
-local function FormatDistanceMeters(distCm)
-    local m = math.max(0.0, (tonumber(distCm) or 0.0) / 100.0)
-    if m >= 1000.0 then
-        return string.format("%.1f km", m / 1000.0)
-    end
-    return string.format("%.0f m", m)
-end
-
-local function AnyCustomOrPlayerMarkerEnabled()
-    for _, en in pairs(State.playerEnabled) do
-        if en == true then return true end
-    end
-    for _, wp in ipairs(State.waypoints) do
-        if wp.enabled ~= false then return true end
-    end
-    return false
-end
-
-local function DestroyHudOverlay()
-    HudMarkerPool = {}
-    if Core.IsValidObj(HudOverlayRoot) and HudOverlayRoot ~= HudOverlayCanvas then
-        pcall(function()
-            if Core.IsValidObj(HudOverlayCanvas) then HudOverlayCanvas:RemoveFromParent() end
-        end)
-    end
-    HudOverlayRoot = nil
-    HudOverlayCanvas = nil
-    HudOverlayPollActive = false
-end
-
-local function GetOrCreateHudMarkerWidget(key, pc)
-    local entry = HudMarkerPool[key]
-    if entry and Core.IsValidObj(entry.Root) then return entry end
-    if not Core.IsValidObj(HudOverlayCanvas) then return nil end
-
-    local outer = Core.GetWidgetOuter(HudOverlayRoot)
-    local vBox = Core.CreateRawWidget(PATHS.VerticalBoxClass, outer)
-    local arrowSize = Core.CreateRawWidget(PATHS.SizeBoxClass, outer)
-    local arrowImg = Core.CreateRawWidget(PATHS.ImageClass, outer)
-    local labelTxt = Core.CreateUserWidget(PATHS.WBPTextClass, HudOverlayRoot, pc)
-    if not (Core.IsValidObj(vBox) and Core.IsValidObj(arrowSize) and Core.IsValidObj(arrowImg) and Core.IsValidObj(labelTxt)) then
-        return nil
-    end
-
-    pcall(function()
-        vBox:SetVisibility(3) -- HitTestInvisible
-        arrowSize:SetWidthOverride(22.0)
-        arrowSize:SetHeightOverride(22.0)
-        if Core.IsValidObj(CachedArrowTexture) and arrowImg.SetBrushFromTexture then
-            arrowImg:SetBrushFromTexture(CachedArrowTexture, false)
-        end
-        arrowSize:AddChild(arrowImg)
-        local aSlot = vBox:AddChildToVerticalBox(arrowSize)
-        if Core.IsValidObj(aSlot) then aSlot:SetHorizontalAlignment(2) end
-
-        labelTxt:SetSize(11)
-        local tSlot = vBox:AddChildToVerticalBox(labelTxt)
-        if Core.IsValidObj(tSlot) then
-            tSlot:SetHorizontalAlignment(2)
-            tSlot:SetPadding({ Left = 0.0, Top = 3.0, Right = 0.0, Bottom = 0.0 })
-        end
-    end)
-
-    local cSlot = HudOverlayCanvas:AddChildToCanvas(vBox)
-    if Core.IsValidObj(cSlot) then
-        pcall(function()
-            cSlot:SetAnchors({ Minimum = { X = 0.0, Y = 0.0 }, Maximum = { X = 0.0, Y = 0.0 } })
-            cSlot:SetAlignment({ X = 0.5, Y = 0.5 })
-            cSlot:SetAutoSize(true)
-        end)
-    end
-
-    entry = { Root = vBox, Slot = cSlot, ArrowImg = arrowImg, LabelTxt = labelTxt, LastText = nil, HasTex = Core.IsValidObj(CachedArrowTexture) }
-    HudMarkerPool[key] = entry
-    return entry
-end
-
-local function UpdateCustomAndPlayerHudMarkers()
-    local pc = Core.GetLocalPlayerController()
-    if not Core.IsValidObj(pc) or not Core.IsValidObj(pc.Pawn) or not Core.IsValidObj(HudOverlayCanvas) then
-        return false
-    end
-
-    local widgetSub = Core.GetWorldSubsystem(pc, Core.PATHS.WidgetSubsystemClass)
-    local hideAll = Core.IsValidObj(widgetSub) and Core.IsValidObj(widgetSub.CurrentWindow)
-
-    local px, py, pz = 0.0, 0.0, 0.0
-    pcall(function()
-        local loc = pc.Pawn:K2_GetActorLocation()
-        if loc then px, py, pz = loc.X or 0, loc.Y or 0, loc.Z or 0 end
-    end)
-
-    local vpW, vpH = 1920.0, 1080.0
-    pcall(function()
-        local outX, outY = {}, {}
-        if pc.GetViewportSize then
-            pc:GetViewportSize(outX, outY)
-            local w = tonumber(outX.SizeX or outX[1])
-            local h = tonumber(outY.SizeY or outY[1])
-            if w and w > 100 and h and h > 100 then vpW, vpH = w, h end
-        end
-    end)
-
-    local targets = {}
-    if not hideAll then
-        for _, wp in ipairs(State.waypoints) do
-            if wp.enabled ~= false then
-                targets[#targets + 1] = {
-                    key   = "wp:" .. tostring(wp.id),
-                    name  = wp.name,
-                    x     = wp.x,
-                    y     = wp.y,
-                    z     = wp.z,
-                    color = wp.color or DEFAULT_WP_COLOR,
-                }
+local function GetActiveHudMarkerManager()
+    local okM, mgrList = pcall(FindAllOf, "WBP_HUDMarkerManager_C")
+    if okM and mgrList then
+        for _, mgr in ipairs(mgrList) do
+            if Core.IsValidObj(mgr) and Core.IsValidObj(mgr.CanvasPanel) then
+                DumpClassSchemaOnce("WBP_HUDMarkerManager", mgr:GetClass())
+                return mgr
             end
         end
+    end
+    return nil
+end
 
-        local anyPlayer = false
-        for _, en in pairs(State.playerEnabled) do
-            if en == true then anyPlayer = true break end
+local function SpawnTransientPinActor(pc, x, y, z)
+    if not Core.IsValidObj(pc) then return nil end
+    local gs = Core.GetCDO(PATHS.GameplayStaticsCDO)
+    if not Core.IsValidObj(gs) then return nil end
+    local cls = StaticFindObject(PATHS.PinnedHUDActorClass)
+    if not Core.IsValidObj(cls) and LoadAsset then
+        pcall(function() cls = LoadAsset(PATHS.PinnedHUDActorClass) end)
+    end
+    if not Core.IsValidObj(cls) then
+        cls = StaticFindObject(PATHS.ActorClass)
+    end
+    if not Core.IsValidObj(cls) then return nil end
+
+    local xf = {
+        Rotation    = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
+        Translation = { X = tonumber(x) or 0.0, Y = tonumber(y) or 0.0, Z = tonumber(z) or 0.0 },
+        Scale3D     = { X = 1.0, Y = 1.0, Z = 1.0 },
+    }
+    local spawned = nil
+    pcall(function()
+        local a = gs:BeginDeferredActorSpawnFromClass(pc, cls, xf, 1, nil)
+        if Core.IsValidObj(a) then
+            gs:FinishSpawningActor(a, xf)
+            spawned = a
         end
-        if anyPlayer then
-            local players = StationData.GetAllPlayers and StationData.GetAllPlayers(pc) or {}
-            for _, pl in ipairs(players) do
-                if pl and not pl.isLocal and pl.name and State.playerEnabled[pl.name] == true then
-                    if type(pl.x) == "number" and type(pl.y) == "number" and type(pl.z) == "number" then
-                        targets[#targets + 1] = {
-                            key   = "pl:" .. pl.name,
-                            name  = pl.name,
-                            x     = pl.x,
-                            y     = pl.y,
-                            z     = pl.z,
-                            color = GetMarkerColor("player:" .. pl.name, DEFAULT_PLAYER_COLOR),
-                        }
+    end)
+    return spawned
+end
+
+local function SetActorNameProperties(actor, displayName)
+    if not Core.IsValidObj(actor) then return end
+    pcall(function()
+        local cls = actor:GetClass()
+        if cls and cls.ForEachProperty then
+            cls:ForEachProperty(function(prop)
+                local pn = SafeStr(prop:GetFName())
+                local pt = SafeStr(prop:GetClass():GetFName())
+                local low = pn:lower()
+                if low:find("name", 1, true) or low:find("title", 1, true) or low:find("label", 1, true) or low:find("text", 1, true) then
+                    if pt == "TextProperty" then
+                        pcall(function() actor[pn] = Core.MakeText(displayName) end)
+                    elseif pt == "StrProperty" then
+                        pcall(function() actor[pn] = displayName end)
+                    end
+                end
+            end)
+        end
+    end)
+end
+
+local function SetContentWidgetName(mcw, displayName)
+    if not Core.IsValidObj(mcw) then return end
+    pcall(function()
+        local setAny = false
+        local function walkAndSet(w, depth)
+            if setAny or depth > 5 or not Core.IsValidObj(w) then return end
+            local txt = ExtractTextFromWBPText(w)
+            if txt ~= "" and not txt:match("^%d+%.?%d*%s*[kKmM]+$") then
+                if SetWidgetTextSafe(w, displayName) then setAny = true end
+                return
+            end
+            if w.GetRootWidget then
+                local okR, rw = pcall(function() return w:GetRootWidget() end)
+                if okR and Core.IsValidObj(rw) then walkAndSet(rw, depth + 1) end
+            end
+            if w.GetChildrenCount and w.GetChildAt then
+                local okN, n = pcall(function() return tonumber(w:GetChildrenCount()) or 0 end)
+                if okN and n > 0 then
+                    for i = 0, math.min(n, 24) - 1 do
+                        local okC, child = pcall(function() return w:GetChildAt(i) end)
+                        if okC and Core.IsValidObj(child) then walkAndSet(child, depth + 1) end
                     end
                 end
             end
         end
-    end
-
-    local activeKeys = {}
-    local margin = 52.0
-    local cx, cy = vpW * 0.5, vpH * 0.5
-
-    for _, t in ipairs(targets) do
-        activeKeys[t.key] = true
-        local entry = GetOrCreateHudMarkerWidget(t.key, pc)
-        if entry then
-            if not entry.HasTex and Core.IsValidObj(CachedArrowTexture) and Core.IsValidObj(entry.ArrowImg) then
-                entry.HasTex = true
-                pcall(function() entry.ArrowImg:SetBrushFromTexture(CachedArrowTexture, false) end)
-            end
-            local dx, dy, dz = t.x - px, t.y - py, t.z - pz
-            local distCm = math.sqrt(dx * dx + dy * dy + dz * dz)
-            local sx, sy = nil, nil
-            local onScreen = false
-            pcall(function()
-                local outPos = {}
-                local okProj = pc:ProjectWorldLocationToScreen({ X = t.x, Y = t.y, Z = t.z }, outPos, false)
-                if okProj and outPos then
-                    local ox = tonumber(outPos.X or (outPos.ScreenLocation and outPos.ScreenLocation.X))
-                    local oy = tonumber(outPos.Y or (outPos.ScreenLocation and outPos.ScreenLocation.Y))
-                    if ox and oy then
-                        sx, sy = ox, oy
-                        onScreen = (sx >= margin and sx <= (vpW - margin) and sy >= margin and sy <= (vpH - margin))
-                    end
-                end
-            end)
-
-            local drawX, drawY = cx, margin
-            local angleDeg = 0.0
-            if onScreen and sx and sy then
-                drawX, drawY = sx, sy
-            else
-                local vx = (sx and (sx - cx)) or dx
-                local vy = (sy and (sy - cy)) or dy
-                if not sx then vx, vy = -vx, -vy end
-                local len = math.sqrt(vx * vx + vy * vy)
-                if len < 0.001 then vx, vy, len = 0.0, -1.0, 1.0 end
-                local nx, ny = vx / len, vy / len
-                local maxX, maxY = cx - margin, cy - margin
-                local scale = math.min(
-                    (math.abs(nx) > 0.0001) and (maxX / math.abs(nx)) or 1e9,
-                    (math.abs(ny) > 0.0001) and (maxY / math.abs(ny)) or 1e9
-                )
-                drawX = cx + nx * scale
-                drawY = cy + ny * scale
-                angleDeg = math.deg(math.atan(ny, nx)) + 90.0
-            end
-
-            local labelStr = string.format("%s\n%s", FormatDistanceMeters(distCm), t.name)
-            pcall(function()
-                entry.Root:SetVisibility(3)
-                if Core.IsValidObj(entry.Slot) then entry.Slot:SetPosition({ X = drawX, Y = drawY }) end
-                if Core.IsValidObj(entry.ArrowImg) then
-                    entry.ArrowImg:SetRenderTransformAngle(angleDeg)
-                    entry.ArrowImg:SetColorAndOpacity(MakeLinearColor(t.color, 1.0))
-                end
-                if Core.IsValidObj(entry.LabelTxt) and entry.LastText ~= labelStr then
-                    entry.LastText = labelStr
-                    entry.LabelTxt:SetText(Core.MakeText(labelStr))
-                end
-            end)
-        end
-    end
-
-    for k, entry in pairs(HudMarkerPool) do
-        if not activeKeys[k] and Core.IsValidObj(entry.Root) then
-            pcall(function() entry.Root:SetVisibility(1) end)
-        end
-    end
-
-    return AnyCustomOrPlayerMarkerEnabled()
+        walkAndSet(mcw, 0)
+    end)
 end
 
-EnsureHudOverlay = function()
-    if not AnyCustomOrPlayerMarkerEnabled() then return end
-    local pc = Core.GetLocalPlayerController()
-    if not Core.IsValidObj(pc) then return end
+local function CreateNativeMarkerInManager(mgr, actor, displayName, rgb)
+    if not (Core.IsValidObj(mgr) and Core.IsValidObj(actor)) then return nil end
 
-    if not Core.IsValidObj(HudOverlayCanvas) then
-        -- Attach directly to Main Sequence's own WBP_HUDMarkerManager_C.CanvasPanel!
-        local okM, mgrList = pcall(FindAllOf, "WBP_HUDMarkerManager_C")
-        if okM and mgrList then
-            for _, mgr in ipairs(mgrList) do
-                if Core.IsValidObj(mgr) and Core.IsValidObj(mgr.CanvasPanel) then
-                    HudOverlayRoot = mgr
-                    HudOverlayCanvas = mgr.CanvasPanel
-                    Core.Log("[BetterMapMarkers] Attached custom HUD marker overlay to WBP_HUDMarkerManager_C.CanvasPanel")
+    -- Snapshot existing WBP_HUDMarker_C instances so we can identify the newly created one
+    local before = {}
+    local okB, listB = pcall(FindAllOf, "WBP_HUDMarker_C")
+    if okB and listB then
+        for _, w in ipairs(listB) do
+            if Core.IsValidObj(w) then before[w:GetAddress()] = true end
+        end
+    end
+
+    local defaultPinCls = StaticFindObject(PATHS.MarkerDefaultPinClass)
+    if not Core.IsValidObj(defaultPinCls) and LoadAsset then
+        pcall(function() defaultPinCls = LoadAsset(PATHS.MarkerDefaultPinClass) end)
+    end
+
+    local lc = MakeLinearColor(rgb, 1.0)
+    local created = nil
+
+    -- Inspect CreateHUDMarker's exact UFunction parameters dynamically so we pass the exact signature!
+    pcall(function()
+        local fn = StaticFindObject("/Game/Blueprints/Widgets/HUDs/WBP_HUDMarkerManager.WBP_HUDMarkerManager_C:CreateHUDMarker")
+        if Core.IsValidObj(fn) and mgr.CreateHUDMarker then
+            local args = {}
+            local hasReturn = false
+            if fn.ForEachProperty then
+                fn:ForEachProperty(function(p)
+                    local pn = SafeStr(p:GetFName())
+                    local pt = SafeStr(p:GetClass():GetFName())
+                    local low = pn:lower()
+                    if low == "returnvalue" or low:find("out", 1, true) == 1 or low == "widget" or low == "hudmarker" then
+                        hasReturn = true
+                        return
+                    end
+                    if pt == "ObjectProperty" or pt == "InterfaceProperty" then
+                        if low:find("actor", 1, true) or low:find("target", 1, true) then
+                            args[#args + 1] = actor
+                        else
+                            args[#args + 1] = nil
+                        end
+                    elseif pt == "ClassProperty" then
+                        args[#args + 1] = defaultPinCls
+                    elseif pt == "StructProperty" then
+                        if low:find("col", 1, true) then
+                            args[#args + 1] = lc
+                        else
+                            args[#args + 1] = { X = 0.0, Y = 0.0, Z = 0.0 }
+                        end
+                    elseif pt == "FloatProperty" or pt == "DoubleProperty" then
+                        if low:find("life", 1, true) or low:find("time", 1, true) or low:find("dur", 1, true) then
+                            args[#args + 1] = -1.0
+                        else
+                            args[#args + 1] = 0.0
+                        end
+                    elseif pt == "BoolProperty" then
+                        args[#args + 1] = false
+                    elseif pt == "TextProperty" then
+                        args[#args + 1] = Core.MakeText(displayName)
+                    elseif pt == "StrProperty" then
+                        args[#args + 1] = displayName
+                    end
+                end)
+            end
+            local okCall, ret = pcall(mgr.CreateHUDMarker, mgr, table.unpack(args))
+            if okCall and Core.IsValidObj(ret) then
+                created = ret
+            end
+        end
+    end)
+
+    -- Find the newly created WBP_HUDMarker_C if CreateHUDMarker returned via out-param or added to MarkerWidgets
+    if not Core.IsValidObj(created) then
+        local okA, listA = pcall(FindAllOf, "WBP_HUDMarker_C")
+        if okA and listA then
+            for _, w in ipairs(listA) do
+                if Core.IsValidObj(w) and not before[w:GetAddress()] then
+                    created = w
                     break
                 end
             end
         end
     end
 
-    if HudOverlayPollActive or not Core.IsValidObj(HudOverlayCanvas) then return end
-    HudOverlayPollActive = true
-    local function TickOverlay()
-        local ok, keep = pcall(UpdateCustomAndPlayerHudMarkers)
-        if ok and keep and Core.IsValidObj(HudOverlayCanvas) then
-            ExecuteInGameThreadWithDelay(33, TickOverlay)
-        else
-            HudOverlayPollActive = false
+    if Core.IsValidObj(created) then
+        local addr = created:GetAddress()
+        TrackedHudMarkers[addr] = { Widget = created, Name = displayName, CustomColor = rgb, IsCustom = true }
+        pcall(function()
+            if created["Set Lifetime"] then created["Set Lifetime"](created, -1.0) end
+            created.LifetimeEnd = -1.0
+            if created["Set Colour"] then created["Set Colour"](created, lc) end
+            created.Colour = lc
+            if Core.IsValidObj(created.MarkerContentWidget) then
+                SetContentWidgetName(created.MarkerContentWidget, displayName)
+            end
+        end)
+        pcall(ApplyStylingToBuiltinHudMarker, created)
+        Core.Log(string.format("[BetterMapMarkers] Spawned NATIVE WBP_HUDMarker_C for '%s'", tostring(displayName)))
+    else
+        Core.Log(string.format("[BetterMapMarkers] Note: CreateHUDMarker did not produce a WBP_HUDMarker_C for '%s' (check SCHEMA log)", tostring(displayName)))
+    end
+
+    return created
+end
+
+local function DestroySingleNativeMarker(key, mgr)
+    local entry = ActiveNativeMarkers[key]
+    if not entry then return end
+    ActiveNativeMarkers[key] = nil
+    pcall(function()
+        if Core.IsValidObj(entry.Marker) then
+            TrackedHudMarkers[entry.Marker:GetAddress()] = nil
+            if Core.IsValidObj(mgr) and mgr.DestroyHUDMarker then
+                mgr:DestroyHUDMarker(entry.Marker)
+            elseif entry.Marker.RemoveFromParent then
+                entry.Marker:RemoveFromParent()
+            end
+        end
+        if Core.IsValidObj(entry.Actor) and entry.Actor.K2_DestroyActor then
+            entry.Actor:K2_DestroyActor()
+        end
+    end)
+end
+
+local function DestroyHudOverlay()
+    local mgr = GetActiveHudMarkerManager()
+    local keys = {}
+    for k in pairs(ActiveNativeMarkers) do keys[#keys + 1] = k end
+    for _, k in ipairs(keys) do
+        DestroySingleNativeMarker(k, mgr)
+    end
+    ActiveNativeMarkers = {}
+    PlayerTrackerPollActive = false
+end
+
+local function AnyPlayerMarkerEnabled()
+    for _, en in pairs(State.playerEnabled) do
+        if en == true then return true end
+    end
+    return false
+end
+
+local function UpdateTrackedPlayerActorPositions()
+    local pc = Core.GetLocalPlayerController()
+    if not Core.IsValidObj(pc) then return false end
+    local anyActive = false
+    local players = StationData.GetAllPlayers and StationData.GetAllPlayers(pc) or {}
+    local byName = {}
+    for _, pl in ipairs(players) do
+        if pl and not pl.isLocal and pl.name then byName[pl.name] = pl end
+    end
+    for _, entry in pairs(ActiveNativeMarkers) do
+        if entry and entry.IsPlayer and Core.IsValidObj(entry.Actor) then
+            anyActive = true
+            local pl = byName[entry.PlayerName]
+            if pl and type(pl.x) == "number" and type(pl.y) == "number" and type(pl.z) == "number" then
+                pcall(function()
+                    entry.Actor:K2_SetActorLocation({ X = pl.x, Y = pl.y, Z = pl.z }, false, {}, false)
+                end)
+            end
         end
     end
-    ExecuteInGameThreadWithDelay(33, TickOverlay)
+    return anyActive and AnyPlayerMarkerEnabled()
+end
+
+EnsureHudOverlay = function()
+    local pc = Core.GetLocalPlayerController()
+    if not Core.IsValidObj(pc) then return end
+    local mgr = GetActiveHudMarkerManager()
+    if not Core.IsValidObj(mgr) then return end
+
+    -- Build desired set of native custom markers (custom waypoints + enabled other players)
+    local desired = {}
+    for _, wp in ipairs(State.waypoints) do
+        if wp.enabled ~= false then
+            desired["wp:" .. tostring(wp.id)] = {
+                name = wp.name, x = wp.x, y = wp.y, z = wp.z,
+                color = wp.color or DEFAULT_WP_COLOR, isPlayer = false,
+            }
+        end
+    end
+
+    if AnyPlayerMarkerEnabled() then
+        local players = StationData.GetAllPlayers and StationData.GetAllPlayers(pc) or {}
+        for _, pl in ipairs(players) do
+            if pl and not pl.isLocal and pl.name and State.playerEnabled[pl.name] == true then
+                if type(pl.x) == "number" and type(pl.y) == "number" and type(pl.z) == "number" then
+                    desired["pl:" .. pl.name] = {
+                        name = pl.name, x = pl.x, y = pl.y, z = pl.z,
+                        color = GetMarkerColor("player:" .. pl.name, DEFAULT_PLAYER_COLOR),
+                        isPlayer = true, playerName = pl.name,
+                    }
+                end
+            end
+        end
+    end
+
+    -- Destroy any active markers no longer desired
+    local toRemove = {}
+    for k in pairs(ActiveNativeMarkers) do
+        if not desired[k] then toRemove[#toRemove + 1] = k end
+    end
+    for _, k in ipairs(toRemove) do
+        DestroySingleNativeMarker(k, mgr)
+    end
+
+    -- Spawn or update desired native markers
+    for k, spec in pairs(desired) do
+        local existing = ActiveNativeMarkers[k]
+        if existing and Core.IsValidObj(existing.Actor) and Core.IsValidObj(existing.Marker) then
+            existing.Name = spec.name
+            existing.Color = spec.color
+            local addr = existing.Marker:GetAddress()
+            TrackedHudMarkers[addr] = { Widget = existing.Marker, Name = spec.name, CustomColor = spec.color, IsCustom = true }
+            pcall(function()
+                if Core.IsValidObj(existing.Marker.MarkerContentWidget) then
+                    SetContentWidgetName(existing.Marker.MarkerContentWidget, spec.name)
+                end
+                ApplyStylingToBuiltinHudMarker(existing.Marker)
+            end)
+        else
+            if existing then DestroySingleNativeMarker(k, mgr) end
+            local actor = SpawnTransientPinActor(pc, spec.x, spec.y, spec.z)
+            if Core.IsValidObj(actor) then
+                SetActorNameProperties(actor, spec.name)
+                local markerW = CreateNativeMarkerInManager(mgr, actor, spec.name, spec.color)
+                if Core.IsValidObj(markerW) then
+                    ActiveNativeMarkers[k] = {
+                        Actor      = actor,
+                        Marker     = markerW,
+                        Name       = spec.name,
+                        Color      = spec.color,
+                        IsPlayer   = spec.isPlayer,
+                        PlayerName = spec.playerName,
+                    }
+                else
+                    pcall(function() actor:K2_DestroyActor() end)
+                end
+            end
+        end
+    end
+
+    -- Start lightweight 100ms position updater only if any live player marker is active
+    if AnyPlayerMarkerEnabled() and not PlayerTrackerPollActive then
+        PlayerTrackerPollActive = true
+        local function TickPlayers()
+            local ok, keep = pcall(UpdateTrackedPlayerActorPositions)
+            if ok and keep then
+                ExecuteInGameThreadWithDelay(100, TickPlayers)
+            else
+                PlayerTrackerPollActive = false
+            end
+        end
+        ExecuteInGameThreadWithDelay(100, TickPlayers)
+    end
 end
 
 --------------------------------------------------------------------------------
@@ -1198,18 +1530,52 @@ local function NavigateWorldMapToLocation(wx, wy, wz)
             for _, poi in ipairs(poiList) do
                 if Core.IsValidObj(poi) and Core.IsValidObj(poi.MapPawn) then
                     local mp = poi.MapPawn
-                    -- Preserve current World Map altitude/zoom (never drop camera inside the station!)
-                    local targetZ = wz + 120000.0
-                    if mp.K2_GetActorLocation then
-                        local curLoc = mp:K2_GetActorLocation()
-                        if curLoc and type(curLoc.Z) == "number" then
-                            targetZ = math.max(wz + 80000.0, curLoc.Z)
+                    DumpClassSchemaOnce("BP_MapPawn", mp:GetClass())
+                    local targetVec = { X = tonumber(wx) or 0.0, Y = tonumber(wy) or 0.0, Z = tonumber(wz) or 0.0 }
+
+                    -- Try native MapPawn focus/move functions (taking an FVector) discovered via reflection
+                    local calledNative = false
+                    local cls = mp:GetClass()
+                    if Core.IsValidObj(cls) and cls.ForEachFunction then
+                        local bestFnName = nil
+                        cls:ForEachFunction(function(fn)
+                            if bestFnName then return end
+                            local fnName = SafeStr(fn:GetFName())
+                            local low = fnName:lower()
+                            if (low:find("focus", 1, true) or low:find("moveto", 1, true) or low:find("goto", 1, true)
+                                or low:find("settarget", 1, true) or low:find("panto", 1, true) or low:find("lookat", 1, true))
+                               and not low:find("ubergraph", 1, true) then
+                                local vecParams = 0
+                                local totalIn = 0
+                                if fn.ForEachProperty then
+                                    fn:ForEachProperty(function(pp)
+                                        local ppn = SafeStr(pp:GetFName()):lower()
+                                        local ppt = SafeStr(pp:GetClass():GetFName())
+                                        if ppn ~= "returnvalue" then
+                                            totalIn = totalIn + 1
+                                            if ppt == "StructProperty" then vecParams = vecParams + 1 end
+                                        end
+                                    end)
+                                end
+                                if vecParams >= 1 and totalIn <= 2 then
+                                    bestFnName = fnName
+                                end
+                            end
+                        end)
+                        if bestFnName and mp[bestFnName] then
+                            local okCall = pcall(mp[bestFnName], mp, targetVec)
+                            if okCall then
+                                calledNative = true
+                                Core.Log("[BetterMapMarkers] Focused MapPawn via native " .. bestFnName)
+                            end
                         end
                     end
-                    if mp.K2_SetActorLocation then
-                        mp:K2_SetActorLocation({ X = wx, Y = wy, Z = targetZ }, false, {}, false)
-                        return
+
+                    -- If no direct FVector focus function found, do NOT teleport raw world coords (which hides map objects)
+                    if not calledNative then
+                        Core.Log("[BetterMapMarkers] NavigateWorldMapToLocation: no native FVector focus func found yet (see SCHEMA BP_MapPawn)")
                     end
+                    return
                 end
             end
         end
@@ -1251,13 +1617,22 @@ end
 local function UpdateAllSwatchesForKey(mKey, rgb)
     local lc = MakeLinearColor(rgb, 1.0)
     for _, info in pairs(EnhancedEntries) do
-        if info and info.Key == mKey and Core.IsValidObj(info.SwatchFill) then
-            pcall(function()
-                info.SwatchFill:SetBrushColor(lc)
-                if info.SwatchFill.InvalidateLayoutAndVolatility then
-                    info.SwatchFill:InvalidateLayoutAndVolatility()
-                end
-            end)
+        if info and info.Key == mKey then
+            if Core.IsValidObj(info.IconImg) then
+                pcall(function()
+                    info.IconImg:SetColorAndOpacity(lc)
+                    if info.IconImg.InvalidateLayoutAndVolatility then
+                        info.IconImg:InvalidateLayoutAndVolatility()
+                    end
+                end)
+            elseif Core.IsValidObj(info.SwatchFill) then
+                pcall(function()
+                    info.SwatchFill:SetBrushColor(lc)
+                    if info.SwatchFill.InvalidateLayoutAndVolatility then
+                        info.SwatchFill:InvalidateLayoutAndVolatility()
+                    end
+                end)
+            end
         end
     end
 end
@@ -1333,20 +1708,36 @@ local function EnhanceMapObjectEntry(entry, pc, isPlayerRow)
         end)
     end
 
-    -- (a) Inject palette colour swatch button right next to the checkbox
-    local swBox, swBtn, swFill = CreateOverlayButton(entry, pc, outer, nil, MakeLinearColor(curCol, 1.0), 22.0, 22.0, function()
+    -- (a) Inject native palette icon button (T_UI_ColourPallete) right next to the checkbox
+    local palTex = GetPaletteIconTexture()
+    local swBox, swBtn, swImg = nil, nil, nil
+    local onPickClick = function()
         OpenPalettePopup("Colour: " .. titleStr, function(rgb)
             SetMarkerColor(mKey, rgb)
             UpdateAllSwatchesForKey(mKey, rgb)
             if RefreshAllBuiltinHudMarkers then pcall(RefreshAllBuiltinHudMarkers) end
+            if EnsureHudOverlay then pcall(EnsureHudOverlay) end
         end)
-    end)
-    if Core.IsValidObj(swBox) then
+    end
+    if Core.IsValidObj(palTex) then
+        swBox, swBtn, swImg = CreateNativeIconButton(entry, pc, outer, palTex, curCol, 24.0, onPickClick)
+    end
+    if not Core.IsValidObj(swBox) then
+        local swFill
+        swBox, swBtn, swFill = CreateOverlayButton(entry, pc, outer, nil, MakeLinearColor(curCol, 1.0), 22.0, 22.0, onPickClick)
+        if Core.IsValidObj(swBox) then
+            local s = rowHBox:AddChildToHorizontalBox(swBox)
+            if Core.IsValidObj(s) then
+                pcall(function() s:SetPadding({ Left = 4.0, Top = 2.0, Right = 4.0, Bottom = 2.0 }); s:SetVerticalAlignment(2) end)
+            end
+            EnhancedEntries[addr] = { SwatchBtn = swBtn, SwatchFill = swFill, Key = mKey }
+        end
+    else
         local s = rowHBox:AddChildToHorizontalBox(swBox)
         if Core.IsValidObj(s) then
             pcall(function() s:SetPadding({ Left = 4.0, Top = 2.0, Right = 4.0, Bottom = 2.0 }); s:SetVerticalAlignment(2) end)
         end
-        EnhancedEntries[addr] = { SwatchBtn = swBtn, SwatchFill = swFill, Key = mKey }
+        EnhancedEntries[addr] = { SwatchBtn = swBtn, IconImg = swImg, Key = mKey }
     end
 end
 
@@ -1465,15 +1856,35 @@ local function EnhanceMapMarkersPanel(panel)
                 end)
                 if Core.IsValidObj(rowHBox) then
                     local eOuter = Core.GetWidgetOuter(entry)
-                    -- Use ASCII "E" (Main Sequence's UI font doesn't include Unicode pencil glyph) tinted with waypoint colour
-                    local editBox, editBtn = CreateOverlayButton(entry, pc, eOuter, "E", MakeLinearColor(wp.color or DEFAULT_WP_COLOR, 0.90), 22.0, 22.0, function()
-                        OpenWaypointDialog(wp)
-                    end)
+                    local editTex = GetEditIconTexture()
+                    local editBox, editBtn = nil, nil
+                    local onEditClick = function() OpenWaypointDialog(wp) end
+                    if Core.IsValidObj(editTex) then
+                        editBox, editBtn = CreateNativeIconButton(entry, pc, eOuter, editTex, wp.color or DEFAULT_WP_COLOR, 24.0, onEditClick)
+                    end
+                    if not Core.IsValidObj(editBox) then
+                        editBox, editBtn = CreateOverlayButton(entry, pc, eOuter, "E", MakeLinearColor(wp.color or DEFAULT_WP_COLOR, 0.90), 22.0, 22.0, onEditClick)
+                    end
                     if Core.IsValidObj(editBox) then
                         tracked.Buttons[#tracked.Buttons + 1] = editBtn
+                        -- Move DeleteButton after Edit so row order is [Checkbox] [Edit] [Trash], matching [Checkbox] [Palette] on other rows!
+                        local delBtn = entry.DeleteButton
+                        local delMoved = false
+                        if Core.IsValidObj(delBtn) and delBtn.RemoveFromParent then
+                            pcall(function()
+                                delBtn:RemoveFromParent()
+                                delMoved = true
+                            end)
+                        end
                         local es = rowHBox:AddChildToHorizontalBox(editBox)
                         if Core.IsValidObj(es) then
                             pcall(function() es:SetPadding({ Left = 4.0, Top = 2.0, Right = 4.0, Bottom = 2.0 }); es:SetVerticalAlignment(2) end)
+                        end
+                        if delMoved and Core.IsValidObj(delBtn) then
+                            local ds = rowHBox:AddChildToHorizontalBox(delBtn)
+                            if Core.IsValidObj(ds) then
+                                pcall(function() ds:SetPadding({ Left = 2.0, Top = 2.0, Right = 2.0, Bottom = 2.0 }); ds:SetVerticalAlignment(2) end)
+                            end
                         end
                     end
                 end
@@ -1640,6 +2051,7 @@ function Feature.RegisterHooks()
                     end
                 end
                 SaveStateToDisk()
+                if EnsureHudOverlay then pcall(EnsureHudOverlay) end
                 if RefreshAllMapMarkersPanels then pcall(RefreshAllMapMarkersPanels) end
             end)
         end
@@ -1658,20 +2070,28 @@ function Feature.RegisterHooks()
         end
     )
 
-    -- 4. Native WBP_HUDMarker_C hooks for arrow colour + appending marker name below distance
+    -- 3d. Observe WBP_MapPOIList_C OnEntrySelected once to dump BP_MapPawn schema
+    Core.TryRegisterHook(
+        "BMM_MapPOIList_OnEntrySelected",
+        "/Game/Blueprints/Widgets/HUDs/Map/WBP_MapPOIList.WBP_MapPOIList_C:BndEvt__WBP_MapPOIList_WBP_MapMarkers_K2Node_ComponentBoundEvent_0_OnEntrySelected__DelegateSignature",
+        function(Context)
+            local poi = Context:get()
+            if Core.IsValidObj(poi) and Core.IsValidObj(poi.MapPawn) then
+                DumpClassSchemaOnce("BP_MapPawn", poi.MapPawn:GetClass())
+            end
+        end
+    )
+
+    -- 4. Native WBP_HUDMarker_C POST-hooks so colour + marker name apply synchronously AFTER SetDistance/SetOnScreen!
     for _, spec in ipairs({
         { "BMM_HUDMarker_SetDistance", "/Game/Blueprints/Widgets/HUDs/WBP_HUDMarker.WBP_HUDMarker_C:SetDistance" },
         { "BMM_HUDMarker_SetOnScreen", "/Game/Blueprints/Widgets/HUDs/WBP_HUDMarker.WBP_HUDMarker_C:SetOnScreen" },
         { "BMM_HUDMarker_Construct",   "/Game/Blueprints/Widgets/HUDs/WBP_HUDMarker.WBP_HUDMarker_C:Construct" },
     }) do
-        Core.TryRegisterHook(spec[1], spec[2], function(Context)
+        Core.TryRegisterHook(spec[1], spec[2], function() end, function(Context)
             local marker = Context:get()
             if Core.IsValidObj(marker) then
-                ExecuteInGameThread(function()
-                    if Core.IsValidObj(marker) then
-                        pcall(ApplyStylingToBuiltinHudMarker, marker)
-                    end
-                end)
+                pcall(ApplyStylingToBuiltinHudMarker, marker)
             end
         end)
     end
