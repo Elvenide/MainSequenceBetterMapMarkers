@@ -1037,7 +1037,16 @@ local function ResolveHudMarkerName(marker)
         end
     end
 
-    pcall(function() tryObj(marker.DMSObject) end)
+    -- 0. Check MarkerContentWidget.DisplayNameText FIRST (gives exact "Nickel Ore Asteroid", Station, Ship names!)
+    pcall(function()
+        local mcw = marker.MarkerContentWidget
+        if Core.IsValidObj(mcw) and Core.IsValidObj(mcw.DisplayNameText) then
+            local txt = ExtractTextFromWBPText(mcw.DisplayNameText)
+            if IsValidMarkerLabel(txt) then name = NormalizeKey(txt) end
+        end
+    end)
+
+    if not name then pcall(function() tryObj(marker.DMSObject) end) end
 
     if not name then
         pcall(function()
@@ -1051,11 +1060,13 @@ local function ResolveHudMarkerName(marker)
                     if okR and Core.IsValidObj(ref) then tryObj(ref) end
                 end
                 if not name then tryObj(a) end
-                -- Generic reflection sweep on BP_PinnedHUDActor_C properties (UObject refs or text/string labels)
+                -- Generic reflection sweep on BP_PinnedHUDActor_C properties (SKIP Solar System / Planet refs so asteroids never resolve to "Pacrainor"!)
                 if not name and a:GetClass().ForEachProperty then
                     a:GetClass():ForEachProperty(function(prop)
                         if name then return end
                         local pn = SafeStr(prop:GetFName())
+                        local low = pn:lower()
+                        if low:find("solar", 1, true) or low:find("system", 1, true) or low:find("planet", 1, true) then return end
                         local pt = SafeStr(prop:GetClass():GetFName())
                         if pt == "ObjectProperty" or pt == "SoftObjectProperty" then
                             local okV, v = pcall(function() return a[pn] end)
@@ -1239,16 +1250,55 @@ local function TintMarkerContentCard(mcw, rgb)
     pcall(walk, mcw, 0)
 end
 
-local function ApplyStylingToBuiltinHudMarker(marker)
+-- Ultra-lightweight per-frame position sync called from SetOffscreenRotation:
+-- ZERO FindAllOf, ZERO widget tree walk, ZERO ForEachProperty -> keeps full 120 FPS!
+local function SyncNameWidgetPositionOnly(marker)
+    if not Core.IsValidObj(marker) then return end
+    local cached = TrackedHudMarkers[marker:GetAddress()]
+    if not cached or not Core.IsValidObj(cached.NameWidget) then return end
+    local nameW = cached.NameWidget
+    if marker.OnScreen ~= false then
+        if cached.LastVis ~= 1 then
+            cached.LastVis = 1
+            pcall(nameW.SetVisibility, nameW, 1)
+        end
+        return
+    end
+    if cached.LastVis ~= 3 then
+        cached.LastVis = 3
+        pcall(nameW.SetVisibility, nameW, 3)
+    end
+    local dt = marker.DistanceText
+    if not Core.IsValidObj(dt) then return end
+    pcall(function()
+        local rt = dt.RenderTransform
+        if rt and rt.Translation then
+            local tx, ty = rt.Translation.X, rt.Translation.Y
+            if type(tx) == "number" and type(ty) == "number" then
+                if cached.LastTx == nil or math.abs(tx - cached.LastTx) > 0.5 or math.abs(ty - cached.LastTy) > 0.5 then
+                    cached.LastTx, cached.LastTy = tx, ty
+                    local dy = (ty < 0.0) and -16.0 or 16.0
+                    nameW:SetRenderTranslation({ X = tx, Y = ty + dy })
+                end
+            end
+        end
+    end)
+end
+
+local function ApplyStylingToBuiltinHudMarker(marker, forceRestyle)
     if not Core.IsValidObj(marker) then return end
     local addr = marker:GetAddress()
     local cached = TrackedHudMarkers[addr]
-    local mName = (cached and IsValidMarkerLabel(cached.Name) and cached.Name) or ResolveHudMarkerName(marker)
+    local mName = (cached and IsValidMarkerLabel(cached.Name) and cached.Name) or nil
+    if not mName and not (cached and cached.ResolveAttempted) then
+        mName = ResolveHudMarkerName(marker)
+    end
     if cached then
         cached.Widget = marker
+        cached.ResolveAttempted = true
         if IsValidMarkerLabel(mName) then cached.Name = mName end
     else
-        TrackedHudMarkers[addr] = { Widget = marker, Name = IsValidMarkerLabel(mName) and mName or nil }
+        TrackedHudMarkers[addr] = { Widget = marker, Name = IsValidMarkerLabel(mName) and mName or nil, ResolveAttempted = true }
         cached = TrackedHudMarkers[addr]
     end
 
@@ -1277,36 +1327,44 @@ local function ApplyStylingToBuiltinHudMarker(marker)
 
     if not IsValidMarkerLabel(mName) then return end
 
-    -- Register DistanceText address
-    pcall(function()
-        if Core.IsValidObj(marker.DistanceText) then
-            TrackedDistanceTexts[marker.DistanceText:GetAddress()] = mName
-        end
-    end)
-
-    -- 1. Apply custom colour to arrow AND on-screen card (skip asteroid cards, which already tint by ore material!)
+    -- 1. Apply custom colour to arrow AND on-screen card ONCE (or when colour changes), skipping asteroid cards!
     local isAst = IsAsteroidMarker(marker, mName)
     local customCol = (not isAst) and ((cached and cached.CustomColor) or State.colors[mName]) or nil
     if customCol then
-        local lc = MakeLinearColor(customCol, 1.0)
-        pcall(function()
-            if marker["Set Colour"] then
-                marker["Set Colour"](marker, lc)
-            end
-            marker.Colour = lc
-            if Core.IsValidObj(marker.OffscreenIndicator) and marker.OffscreenIndicator.SetColorAndOpacity then
-                marker.OffscreenIndicator:SetColorAndOpacity(lc)
-            end
-            local mcw = marker.MarkerContentWidget
-            if Core.IsValidObj(mcw) then
-                TintMarkerContentCard(mcw, customCol)
-            end
-        end)
+        local colKey = string.format("%.3f,%.3f,%.3f", customCol.R or 0, customCol.G or 0, customCol.B or 0)
+        if forceRestyle or cached.StyledColorKey ~= colKey then
+            cached.StyledColorKey = colKey
+            local lc = MakeLinearColor(customCol, 1.0)
+            pcall(function()
+                if marker["Set Colour"] then
+                    marker["Set Colour"](marker, lc)
+                end
+                marker.Colour = lc
+                if Core.IsValidObj(marker.OffscreenIndicator) and marker.OffscreenIndicator.SetColorAndOpacity then
+                    marker.OffscreenIndicator:SetColorAndOpacity(lc)
+                end
+                local mcw = marker.MarkerContentWidget
+                if Core.IsValidObj(mcw) then
+                    TintMarkerContentCard(mcw, customCol)
+                end
+            end)
+        end
     end
 
-    -- 1b. For our custom waypoints & live player markers, replace "Unspecified" on the native on-screen card with mName!
-    if cached and cached.IsCustom and Core.IsValidObj(marker.MarkerContentWidget) then
+    -- 1b. For our custom waypoints & live player markers, replace "Unspecified" on the native on-screen card ONCE (or when renamed)!
+    if cached and cached.IsCustom and cached.CardNameApplied ~= mName and Core.IsValidObj(marker.MarkerContentWidget) then
+        cached.CardNameApplied = mName
         pcall(SetContentWidgetName, marker.MarkerContentWidget, mName)
+    end
+
+    -- 1c. If this is an asteroid marker and we couldn't resolve an ore/asteroid descriptor, don't show a wrong planet name!
+    if isAst then
+        local low = mName:lower()
+        local isOreName = low:find("asteroid", 1, true) or low:find("ore", 1, true) or low:find("ice", 1, true)
+            or low:find("silica", 1, true) or low:find("graphite", 1, true) or low:find("cobalt", 1, true)
+            or low:find("nickel", 1, true) or low:find("titanium", 1, true) or low:find("iridium", 1, true)
+            or low:find("lonsdaleite", 1, true) or low:find("strange", 1, true) or low:find("water", 1, true)
+        if not isOreName then return end
     end
 
     -- 2. Dedicated sibling NameText widget next to DistanceText so SetDistance can NEVER overwrite it!
@@ -1388,7 +1446,7 @@ RefreshAllBuiltinHudMarkers = function()
     if okAll and list then
         for _, m in ipairs(list) do
             if Core.IsValidObj(m) then
-                pcall(ApplyStylingToBuiltinHudMarker, m)
+                pcall(ApplyStylingToBuiltinHudMarker, m, true)
             end
         end
     end
@@ -1891,34 +1949,37 @@ local function NavigateWorldMapToLocation(wx, wy, wz)
                 end)
 
                 local mv = mp.MapView
-                if Core.IsValidObj(mv) and mv:GetClass().GetSuperStruct then
-                    pcall(function()
-                        local sup = mv:GetClass():GetSuperStruct()
-                        if Core.IsValidObj(sup) then DumpClassSchemaOnce("UDMSMapView_Super", sup) end
-                    end)
-                end
                 local curLoc = mp.K2_GetActorLocation and mp:K2_GetActorLocation() or { X = 0, Y = 0, Z = 0 }
-                local curUnscaled = nil
-                if Core.IsValidObj(mv) and mv.GetUnscaledOffset then
-                    pcall(function() curUnscaled = mv:GetUnscaledOffset() end)
-                end
 
-                -- Update C++ UDMSMapView's WorldOffset via AddCameraOffset (log exact result!)
-                local addOk, addErr = false, "no_mv"
-                if Core.IsValidObj(mv) then
-                    addOk, addErr = pcall(function()
-                        if curUnscaled and type(curUnscaled.X) == "number" and mv.AddCameraOffset then
-                            local dx = targetWX - curUnscaled.X
-                            local dy = targetWY - curUnscaled.Y
-                            local dz = targetWZ - curUnscaled.Z
-                            mv:AddCameraOffset({ X = dx, Y = dy, Z = dz })
+                -- Update C++ UDMSMapView's ViewLocation IN-PLACE (handles both FVector and Q16.16 FFPVector!)
+                -- so panning (AddCameraOffset) and zooming (AddZoom) start from the waypoint and NEVER snap back!
+                local vlInfo = "none"
+                if Core.IsValidObj(mv) and mv.ViewLocation ~= nil then
+                    pcall(function()
+                        local vl = mv.ViewLocation
+                        if type(vl.X) == "number" then
+                            -- Plain FVector: auto-detect whether ViewLocation is in world cm (~targetWX), meters (~targetWX*0.01), or map units (~targetWX*scale)
+                            local ratio = (math.abs(targetWX) > 100.0) and (math.abs(vl.X) / math.abs(targetWX)) or 1.0
+                            local uScale = (ratio > 0.5) and 1.0 or ((ratio > 0.005 and math.abs(ratio - 0.01) < 0.005) and 0.01 or scale)
+                            vlInfo = string.format("FVec(old=%.1f,%.1f,%.1f uScale=%.4f)", vl.X, vl.Y, vl.Z, uScale)
+                            vl.X = targetWX * uScale
+                            vl.Y = targetWY * uScale
+                            vl.Z = targetWZ * uScale
+                        else
+                            -- Q16.16 FFPVector { X={Value}, Y={Value}, Z={Value} }
+                            local vx, vy, vz = Core.GetFPVector(vl)
+                            local ratio = (math.abs(targetWX) > 100.0) and (math.abs(vx) / math.abs(targetWX)) or 1.0
+                            local uScale = (ratio > 0.5) and 1.0 or ((ratio > 0.005 and math.abs(ratio - 0.01) < 0.005) and 0.01 or scale)
+                            vlInfo = string.format("FFPVec(old=%.1f,%.1f,%.1f uScale=%.4f)", vx, vy, vz, uScale)
+                            vl.X.Value = math.floor(targetWX * uScale * 65536.0 + 0.5)
+                            vl.Y.Value = math.floor(targetWY * uScale * 65536.0 + 0.5)
+                            vl.Z.Value = math.floor(targetWZ * uScale * 65536.0 + 0.5)
                         end
                     end)
                 end
-                Core.Log(string.format("[BetterMapMarkers] MapNav: scale=%.6f curMap=(%.1f,%.1f,%.1f) unscaled=(%.1f,%.1f,%.1f) targetMap=(%.1f,%.1f,%.1f) addOk=%s(%s)",
-                    scale, curLoc.X or 0, curLoc.Y or 0, curLoc.Z or 0,
-                    curUnscaled and curUnscaled.X or 0, curUnscaled and curUnscaled.Y or 0, curUnscaled and curUnscaled.Z or 0,
-                    mapX, mapY, mapZ, tostring(addOk), tostring(addErr)))
+
+                Core.Log(string.format("[BetterMapMarkers] MapNav: scale=%.6f curMap=(%.1f,%.1f,%.1f) targetMap=(%.1f,%.1f,%.1f) vl=%s",
+                    scale, curLoc.X or 0, curLoc.Y or 0, curLoc.Z or 0, mapX, mapY, mapZ, vlInfo))
 
                 -- Smoothly glide BP_MapPawn to targetMap
                 pcall(function()
@@ -2501,11 +2562,22 @@ function Feature.RegisterHooks()
         end
     )
 
-    -- 4. Native WBP_HUDMarker_C hooks for arrow colour + syncing sibling NameWidget position beneath DistanceText
+    -- 4. Native WBP_HUDMarker_C hooks:
+    --    - SetOffscreenRotation runs EVERY FRAME -> ONLY run ultra-fast SyncNameWidgetPositionOnly (zero tree walk, full 120 FPS!)
+    --    - SetOnScreen & Construct run rarely -> run full ApplyStylingToBuiltinHudMarker (tint card + attach NameWidget once)
+    Core.TryRegisterHook(
+        "BMM_HUDMarker_SetOffscreenRot",
+        "/Game/Blueprints/Widgets/HUDs/WBP_HUDMarker.WBP_HUDMarker_C:SetOffscreenRotation",
+        function(Context)
+            local marker = Context:get()
+            if Core.IsValidObj(marker) then
+                SyncNameWidgetPositionOnly(marker)
+            end
+        end
+    )
     for _, spec in ipairs({
-        { "BMM_HUDMarker_SetOffscreenRot", "/Game/Blueprints/Widgets/HUDs/WBP_HUDMarker.WBP_HUDMarker_C:SetOffscreenRotation" },
-        { "BMM_HUDMarker_SetOnScreen",     "/Game/Blueprints/Widgets/HUDs/WBP_HUDMarker.WBP_HUDMarker_C:SetOnScreen" },
-        { "BMM_HUDMarker_Construct",       "/Game/Blueprints/Widgets/HUDs/WBP_HUDMarker.WBP_HUDMarker_C:Construct" },
+        { "BMM_HUDMarker_SetOnScreen", "/Game/Blueprints/Widgets/HUDs/WBP_HUDMarker.WBP_HUDMarker_C:SetOnScreen" },
+        { "BMM_HUDMarker_Construct",   "/Game/Blueprints/Widgets/HUDs/WBP_HUDMarker.WBP_HUDMarker_C:Construct" },
     }) do
         Core.TryRegisterHook(spec[1], spec[2], function(Context)
             local marker = Context:get()
