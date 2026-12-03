@@ -711,6 +711,29 @@ end
 
 local TrackedHudMarkers = {} -- markerAddr -> { Widget, Name }
 
+local function ExtractTextFromWBPText(w)
+    if not Core.IsValidObj(w) then return "" end
+    local res = ""
+    pcall(function()
+        if Core.IsValidObj(w.TextBlock) and w.TextBlock.GetText then
+            res = SafeStr(w.TextBlock:GetText())
+        end
+        if res == "" and w.GetText then
+            res = SafeStr(w:GetText())
+        end
+        if res == "" and w.Text ~= nil then
+            res = SafeStr(w.Text)
+        end
+        if res == "" and w.GetRootWidget then
+            local rw = w:GetRootWidget()
+            if Core.IsValidObj(rw) and rw.GetText then
+                res = SafeStr(rw:GetText())
+            end
+        end
+    end)
+    return NormalizeKey(res)
+end
+
 local function ResolveHudMarkerName(marker)
     if not Core.IsValidObj(marker) then return nil end
     local name = nil
@@ -746,6 +769,8 @@ local function ResolveHudMarkerName(marker)
     return name and NormalizeKey(name) or nil
 end
 
+local HudMarkerDiagLogged = false
+
 local function ApplyStylingToBuiltinHudMarker(marker)
     if not Core.IsValidObj(marker) then return end
     local addr = marker:GetAddress()
@@ -760,6 +785,12 @@ local function ApplyStylingToBuiltinHudMarker(marker)
                 CachedArrowTexture = marker.OffscreenArrowTexture
             end
         end)
+    end
+
+    if not HudMarkerDiagLogged then
+        HudMarkerDiagLogged = true
+        Core.Log(string.format("[BetterMapMarkers] HUDMarker diag: name='%s' onScreen=%s hasSetColour=%s hasDist=%s",
+            tostring(mName), tostring(marker.OnScreen), tostring(marker["Set Colour"] ~= nil), tostring(Core.IsValidObj(marker.DistanceText))))
     end
 
     if not mName or mName == "" then return end
@@ -784,12 +815,7 @@ local function ApplyStylingToBuiltinHudMarker(marker)
     pcall(function()
         if marker.OnScreen == false and Core.IsValidObj(marker.DistanceText) then
             local dt = marker.DistanceText
-            local curTxt = ""
-            if dt.GetText then
-                curTxt = SafeStr(dt:GetText())
-            elseif Core.IsValidObj(dt.TextBlock) and dt.TextBlock.GetText then
-                curTxt = SafeStr(dt.TextBlock:GetText())
-            end
+            local curTxt = ExtractTextFromWBPText(dt)
             if curTxt ~= "" and not curTxt:find(mName, 1, true) then
                 local newTxt = curTxt .. "\n" .. mName
                 if dt.SetText then
@@ -803,10 +829,16 @@ local function ApplyStylingToBuiltinHudMarker(marker)
 end
 
 RefreshAllBuiltinHudMarkers = function()
+    local okAll, list = pcall(FindAllOf, "WBP_HUDMarker_C")
+    if okAll and list then
+        for _, m in ipairs(list) do
+            if Core.IsValidObj(m) then
+                pcall(ApplyStylingToBuiltinHudMarker, m)
+            end
+        end
+    end
     for addr, entry in pairs(TrackedHudMarkers) do
-        if entry and Core.IsValidObj(entry.Widget) then
-            pcall(ApplyStylingToBuiltinHudMarker, entry.Widget)
-        else
+        if not entry or not Core.IsValidObj(entry.Widget) then
             TrackedHudMarkers[addr] = nil
         end
     end
@@ -1043,24 +1075,16 @@ EnsureHudOverlay = function()
     if not Core.IsValidObj(pc) then return end
 
     if not Core.IsValidObj(HudOverlayCanvas) then
-        local okH, hud = pcall(FindFirstOf, "WBP_CharacterHUD_C")
-        if okH and Core.IsValidObj(hud) then
-            local outer = Core.GetWidgetOuter(hud)
-            local canvas = Core.CreateRawWidget(PATHS.CanvasPanelClass, outer)
-            if Core.IsValidObj(canvas) then
-                pcall(function()
-                    local rw = hud.GetRootWidget and hud:GetRootWidget() or nil
-                    if Core.IsValidObj(rw) and rw.AddChildToCanvas then
-                        local s = rw:AddChildToCanvas(canvas)
-                        if Core.IsValidObj(s) then
-                            s:SetAnchors({ Minimum = { X = 0.0, Y = 0.0 }, Maximum = { X = 1.0, Y = 1.0 } })
-                            s:SetOffsets({ Left = 0, Top = 0, Right = 0, Bottom = 0 })
-                        end
-                        canvas:SetVisibility(3) -- HitTestInvisible
-                        HudOverlayRoot = hud
-                        HudOverlayCanvas = canvas
-                    end
-                end)
+        -- Attach directly to Main Sequence's own WBP_HUDMarkerManager_C.CanvasPanel!
+        local okM, mgrList = pcall(FindAllOf, "WBP_HUDMarkerManager_C")
+        if okM and mgrList then
+            for _, mgr in ipairs(mgrList) do
+                if Core.IsValidObj(mgr) and Core.IsValidObj(mgr.CanvasPanel) then
+                    HudOverlayRoot = mgr
+                    HudOverlayCanvas = mgr.CanvasPanel
+                    Core.Log("[BetterMapMarkers] Attached custom HUD marker overlay to WBP_HUDMarkerManager_C.CanvasPanel")
+                    break
+                end
             end
         end
     end
@@ -1108,29 +1132,52 @@ local function WalkChildren(parent, visitor)
     end
 end
 
-local EntryLayoutDiagLogged = false
+local PlayerCheckboxEntries = {} -- entryAddr -> playerName
 
-local function ExtractTextFromWBPText(w)
-    if not Core.IsValidObj(w) then return "" end
-    local res = ""
+local function SetNativeCheckBoxState(wbpCheck, checked)
+    if not Core.IsValidObj(wbpCheck) then return end
     pcall(function()
-        if Core.IsValidObj(w.TextBlock) and w.TextBlock.GetText then
-            res = SafeStr(w.TextBlock:GetText())
-        end
-        if res == "" and w.GetText then
-            res = SafeStr(w:GetText())
-        end
-        if res == "" and w.Text ~= nil then
-            res = SafeStr(w.Text)
-        end
-        if res == "" and w.GetRootWidget then
-            local rw = w:GetRootWidget()
-            if Core.IsValidObj(rw) and rw.GetText then
-                res = SafeStr(rw:GetText())
-            end
+        if wbpCheck.SetIsChecked then wbpCheck:SetIsChecked(checked == true) end
+        if Core.IsValidObj(wbpCheck.CheckBox) and wbpCheck.CheckBox.SetIsChecked then
+            wbpCheck.CheckBox:SetIsChecked(checked == true)
+        elseif Core.IsValidObj(wbpCheck.CheckBox_0) and wbpCheck.CheckBox_0.SetIsChecked then
+            wbpCheck.CheckBox_0:SetIsChecked(checked == true)
         end
     end)
-    return NormalizeKey(res)
+end
+
+local function IsLocalPlayerNameOrObj(pc, titleStr, saveableObj)
+    if Core.IsValidObj(pc) then
+        if Core.IsValidObj(saveableObj) and Core.IsValidObj(pc.PlayerObject) then
+            if saveableObj:GetAddress() == pc.PlayerObject:GetAddress() then
+                return true
+            end
+        end
+        local localName = ""
+        pcall(function()
+            if Core.IsValidObj(pc.PlayerState) and pc.PlayerState.GetPlayerName then
+                localName = NormalizeKey(SafeStr(pc.PlayerState:GetPlayerName()))
+            end
+        end)
+        if localName ~= "" and titleStr ~= "" and localName:lower() == titleStr:lower() then
+            return true
+        end
+    end
+    return false
+end
+
+local function UpdateAllSwatchesForKey(mKey, rgb)
+    local lc = MakeLinearColor(rgb, 1.0)
+    for _, info in pairs(EnhancedEntries) do
+        if info and info.Key == mKey and Core.IsValidObj(info.SwatchFill) then
+            pcall(function()
+                info.SwatchFill:SetBrushColor(lc)
+                if info.SwatchFill.InvalidateLayoutAndVolatility then
+                    info.SwatchFill:InvalidateLayoutAndVolatility()
+                end
+            end)
+        end
+    end
 end
 
 local function EnhanceMapObjectEntry(entry, pc, isPlayerRow)
@@ -1139,110 +1186,84 @@ local function EnhanceMapObjectEntry(entry, pc, isPlayerRow)
     if EnhancedEntries[addr] and Core.IsValidObj(EnhancedEntries[addr].SwatchBtn) then return end
 
     local titleStr = ExtractTextFromWBPText(entry.TitleText)
-    if titleStr == "" then
+    local so = nil
+    pcall(function() so = entry["Saveable Object"] end)
+    if titleStr == "" and Core.IsValidObj(so) then
         pcall(function()
-            local so = entry["Saveable Object"]
-            if Core.IsValidObj(so) then
-                if StationData.GetStationDisplayName then
-                    local sn = StationData.GetStationDisplayName(so)
-                    if type(sn) == "string" and sn ~= "" and sn ~= "Station" then titleStr = NormalizeKey(sn) end
-                end
-                if titleStr == "" then
-                    for _, prop in ipairs({ "DisplayName", "Name", "PlayerName", "ShipName", "StationName" }) do
-                        local v = SafeStr(so[prop])
-                        if v ~= "" then titleStr = NormalizeKey(v) break end
-                    end
+            if StationData.GetStationDisplayName then
+                local sn = StationData.GetStationDisplayName(so)
+                if type(sn) == "string" and sn ~= "" and sn ~= "Station" then titleStr = NormalizeKey(sn) end
+            end
+            if titleStr == "" then
+                for _, prop in ipairs({ "DisplayName", "Name", "PlayerName", "ShipName", "StationName" }) do
+                    local v = SafeStr(so[prop])
+                    if v ~= "" then titleStr = NormalizeKey(v) break end
                 end
             end
         end)
     end
+    if titleStr == "" then return end
 
-    -- Walk up from WBP_CheckBox (or TitleText) to find the enclosing HorizontalBox / GridPanel
+    -- (5) Never add a checkbox or colour picker next to the local player's own username!
+    if isPlayerRow and IsLocalPlayerNameOrObj(pc, titleStr, so) then
+        return
+    end
+
     local rowHBox = nil
-    local rowGrid = nil
-    local chainLog = {}
     pcall(function()
         local cur = Core.IsValidObj(entry.WBP_CheckBox) and entry.WBP_CheckBox or entry.TitleText
         for _ = 1, 5 do
             if not Core.IsValidObj(cur) or not cur.GetParent then break end
             local p = cur:GetParent()
             if not Core.IsValidObj(p) then break end
-            local cn = SafeStr(p:GetClass():GetFName())
-            chainLog[#chainLog + 1] = cn
-            if cn == "HorizontalBox" then
+            if SafeStr(p:GetClass():GetFName()) == "HorizontalBox" then
                 rowHBox = p
                 break
-            elseif cn == "GridPanel" and not Core.IsValidObj(rowGrid) then
-                rowGrid = p
             end
             cur = p
         end
     end)
-    if not EntryLayoutDiagLogged then
-        EntryLayoutDiagLogged = true
-        Core.Log(string.format("[BetterMapMarkers] MapObjectEntry title='%s' parentChain=[%s] isPlayer=%s",
-            titleStr, table.concat(chainLog, " -> "), tostring(isPlayerRow)))
-    end
-    if titleStr == "" then return end
+    if not Core.IsValidObj(rowHBox) then return end
 
-    local targetPanel = rowHBox or rowGrid
-    if not Core.IsValidObj(targetPanel) then return end
-
-    local function AddToRow(widget, padLeft, padRight)
-        if Core.IsValidObj(rowHBox) then
-            local s = rowHBox:AddChildToHorizontalBox(widget)
-            if Core.IsValidObj(s) then
-                pcall(function() s:SetPadding({ Left = padLeft or 4.0, Top = 2.0, Right = padRight or 4.0, Bottom = 2.0 }); s:SetVerticalAlignment(2) end)
-            end
-        elseif Core.IsValidObj(rowGrid) then
-            local col = 3
-            pcall(function()
-                if Core.IsValidObj(entry.WBP_CheckBox) and Core.IsValidObj(entry.WBP_CheckBox.Slot) then
-                    col = (tonumber(entry.WBP_CheckBox.Slot.Column) or 2) + 1
-                end
-            end)
-            local s = rowGrid:AddChildToGrid(widget, 0, col)
-            if Core.IsValidObj(s) then
-                pcall(function() s:SetPadding({ Left = padLeft or 4.0, Top = 2.0, Right = padRight or 4.0, Bottom = 2.0 }); s:SetVerticalAlignment(2) end)
-            end
+    -- (1) Collapse hidden DeleteButton / WBP_Toggle_Icon spacers so the colour swatch sits RIGHT next to WBP_CheckBox!
+    pcall(function()
+        if Core.IsValidObj(entry.DeleteButton) and entry.DeleteButton:GetVisibility() == 2 then
+            entry.DeleteButton:SetVisibility(1) -- Collapsed (free reserved space!)
         end
-    end
+        if Core.IsValidObj(entry.WBP_Toggle_Icon) and entry.WBP_Toggle_Icon:GetVisibility() == 2 then
+            entry.WBP_Toggle_Icon:SetVisibility(1)
+        end
+        if Core.IsValidObj(entry.WBP_CheckBox) and Core.IsValidObj(entry.WBP_CheckBox.Slot) then
+            entry.WBP_CheckBox.Slot:SetPadding({ Left = 4.0, Top = 0.0, Right = 4.0, Bottom = 0.0 })
+        end
+    end)
 
     local outer = Core.GetWidgetOuter(entry)
     local mKey = isPlayerRow and ("player:" .. titleStr) or titleStr
     local curCol = GetMarkerColor(mKey, isPlayerRow and DEFAULT_PLAYER_COLOR or DEFAULT_COLOR)
 
-    -- (c) For Player rows (whose native WBP_CheckBox is hidden), inject our own toggle checkbox
-    if isPlayerRow then
-        local isOn = (State.playerEnabled[titleStr] == true)
-        local chkBox, _, chkFill, chkTxt = CreateOverlayButton(
-            entry, pc, outer, isOn and "X" or "", isOn and UI_COLORS.CheckOn or UI_COLORS.CheckOff, 22.0, 22.0,
-            function()
-                State.playerEnabled[titleStr] = not (State.playerEnabled[titleStr] == true)
-                SaveStateToDisk()
-                local onNow = State.playerEnabled[titleStr] == true
-                if Core.IsValidObj(chkFill) then pcall(function() chkFill:SetBrushColor(onNow and UI_COLORS.CheckOn or UI_COLORS.CheckOff) end) end
-                if Core.IsValidObj(chkTxt) then pcall(function() chkTxt:SetText(Core.MakeText(onNow and "X" or "")) end) end
-                EnsureHudOverlay()
-            end
-        )
-        if Core.IsValidObj(chkBox) then
-            AddToRow(chkBox, 4.0, 4.0)
-        end
+    -- (2) For Player rows, unhide & reuse the REAL native entry.WBP_CheckBox!
+    if isPlayerRow and Core.IsValidObj(entry.WBP_CheckBox) then
+        PlayerCheckboxEntries[addr] = titleStr
+        pcall(function()
+            entry.WBP_CheckBox:SetVisibility(0) -- Visible
+            SetNativeCheckBoxState(entry.WBP_CheckBox, State.playerEnabled[titleStr] == true)
+        end)
     end
 
-    -- (a) Inject palette color swatch button to the right of the checkbox
+    -- (a) Inject palette colour swatch button right next to the checkbox
     local swBox, swBtn, swFill = CreateOverlayButton(entry, pc, outer, nil, MakeLinearColor(curCol, 1.0), 22.0, 22.0, function()
         OpenPalettePopup("Colour: " .. titleStr, function(rgb)
             SetMarkerColor(mKey, rgb)
-            if Core.IsValidObj(swFill) then
-                pcall(function() swFill:SetBrushColor(MakeLinearColor(rgb, 1.0)) end)
-            end
+            UpdateAllSwatchesForKey(mKey, rgb)
             if RefreshAllBuiltinHudMarkers then pcall(RefreshAllBuiltinHudMarkers) end
         end)
     end)
     if Core.IsValidObj(swBox) then
-        AddToRow(swBox, 6.0, 4.0)
+        local s = rowHBox:AddChildToHorizontalBox(swBox)
+        if Core.IsValidObj(s) then
+            pcall(function() s:SetPadding({ Left = 4.0, Top = 2.0, Right = 4.0, Bottom = 2.0 }); s:SetVerticalAlignment(2) end)
+        end
         EnhancedEntries[addr] = { SwatchBtn = swBtn, SwatchFill = swFill, Key = mKey }
     end
 end
@@ -1356,7 +1377,12 @@ local function EnhanceMapMarkersPanel(panel)
                     OpenPalettePopup("Colour: " .. wp.name, function(rgb)
                         wp.color = rgb
                         SaveStateToDisk()
-                        if Core.IsValidObj(swFill) then pcall(function() swFill:SetBrushColor(MakeLinearColor(rgb, 1.0)) end) end
+                        if Core.IsValidObj(swFill) then
+                            pcall(function()
+                                swFill:SetBrushColor(MakeLinearColor(rgb, 1.0))
+                                if swFill.InvalidateLayoutAndVolatility then swFill:InvalidateLayoutAndVolatility() end
+                            end)
+                        end
                     end)
                 end)
                 if Core.IsValidObj(swBox) then
@@ -1498,6 +1524,32 @@ function Feature.RegisterHooks()
         end
     )
 
+    -- 3c. Hook native WBP_MapObjectEntry_C checkbox change for Player rows!
+    Core.TryRegisterHook(
+        "BMM_MapObjectEntry_CheckChanged",
+        "/Game/Blueprints/Widgets/HUDs/Map/WBP_MapObjectEntry.WBP_MapObjectEntry_C:BndEvt__WBP_MapObjectEntry_WBP_CheckBox_K2Node_ComponentBoundEvent_3_OnCheckStateChanged__DelegateSignature",
+        function(Context, CheckedParam)
+            local entry = Context:get()
+            if not Core.IsValidObj(entry) then return end
+            local pName = PlayerCheckboxEntries[entry:GetAddress()]
+            if not pName then return end
+            local isChecked = nil
+            pcall(function()
+                if type(CheckedParam) == "boolean" then isChecked = CheckedParam
+                elseif CheckedParam and CheckedParam.get then isChecked = (CheckedParam:get() == true) end
+            end)
+            ExecuteInGameThreadWithDelay(10, function()
+                if isChecked == nil then
+                    State.playerEnabled[pName] = not (State.playerEnabled[pName] == true)
+                else
+                    State.playerEnabled[pName] = isChecked
+                end
+                SaveStateToDisk()
+                EnsureHudOverlay()
+            end)
+        end
+    )
+
     -- 4. Native WBP_HUDMarker_C hooks for arrow colour + appending marker name below distance
     for _, spec in ipairs({
         { "BMM_HUDMarker_SetDistance", "/Game/Blueprints/Widgets/HUDs/WBP_HUDMarker.WBP_HUDMarker_C:SetDistance" },
@@ -1566,7 +1618,12 @@ function Feature.OnMapLoad()
 end
 
 function Feature.OnClientRestart()
-    ExecuteInGameThreadWithDelay(1500, EnsureHudOverlay)
+    -- Re-register Blueprint hooks once /Game/ widgets (WBP_HUDMarker_C, WBP_MapMarkers_C, etc.) are loaded in memory!
+    ExecuteInGameThreadWithDelay(1500, function()
+        Feature.RegisterHooks()
+        pcall(RefreshAllBuiltinHudMarkers)
+        pcall(EnsureHudOverlay)
+    end)
 end
 
 function Feature.PruneCaches()
