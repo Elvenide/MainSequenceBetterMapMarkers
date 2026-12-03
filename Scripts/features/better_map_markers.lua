@@ -91,6 +91,7 @@ local State = {
     playerEnabled = {}, -- playerName -> bool
     waypoints     = {}, -- array of { id, name, x, y, z, color = {R,G,B}, enabled }
     nextWpId      = 1,
+    wpVersion     = 1,  -- incremented ONLY when waypoints change (avoids rebuilding CustomBox on native checkbox RefreshList!)
 }
 
 local function SafeStr(val)
@@ -126,6 +127,7 @@ local function MakeLinearColor(c, alpha)
 end
 
 local function SaveStateToDisk()
+    State.wpVersion = (State.wpVersion or 1) + 1
     local path = GetSidecarPath(State.saveKey)
     local f = io.open(path, "w")
     if not f then
@@ -1251,38 +1253,46 @@ local function TintMarkerContentCard(mcw, rgb)
 end
 
 -- Ultra-lightweight per-frame position sync called from SetOffscreenRotation:
--- ZERO FindAllOf, ZERO widget tree walk, ZERO ForEachProperty -> keeps full 120 FPS!
-local function SyncNameWidgetPositionOnly(marker)
-    if not Core.IsValidObj(marker) then return end
+-- Early-outs immediately if rotation angle hasn't changed by >0.5 deg -> zero property lookups, full 120 FPS!
+local function SyncNameWidgetPositionOnly(marker, degVal)
     local cached = TrackedHudMarkers[marker:GetAddress()]
-    if not cached or not Core.IsValidObj(cached.NameWidget) then return end
+    if not cached then return end
     local nameW = cached.NameWidget
+    if not nameW or not nameW:IsValid() then return end
     if marker.OnScreen ~= false then
         if cached.LastVis ~= 1 then
             cached.LastVis = 1
-            pcall(nameW.SetVisibility, nameW, 1)
+            nameW:SetVisibility(1)
         end
         return
     end
     if cached.LastVis ~= 3 then
         cached.LastVis = 3
-        pcall(nameW.SetVisibility, nameW, 3)
+        nameW:SetVisibility(3)
     end
-    local dt = marker.DistanceText
-    if not Core.IsValidObj(dt) then return end
-    pcall(function()
-        local rt = dt.RenderTransform
-        if rt and rt.Translation then
-            local tx, ty = rt.Translation.X, rt.Translation.Y
-            if type(tx) == "number" and type(ty) == "number" then
-                if cached.LastTx == nil or math.abs(tx - cached.LastTx) > 0.5 or math.abs(ty - cached.LastTy) > 0.5 then
-                    cached.LastTx, cached.LastTy = tx, ty
-                    local dy = (ty < 0.0) and -16.0 or 16.0
-                    nameW:SetRenderTranslation({ X = tx, Y = ty + dy })
-                end
+    if type(degVal) == "number" then
+        if cached.LastDeg ~= nil and math.abs(degVal - cached.LastDeg) < 0.5 then
+            return
+        end
+        cached.LastDeg = degVal
+    end
+    local dt = cached.DistanceText
+    if not dt or not dt:IsValid() then
+        dt = marker.DistanceText
+        cached.DistanceText = dt
+        if not dt or not dt:IsValid() then return end
+    end
+    local rt = dt.RenderTransform
+    if rt and rt.Translation then
+        local tx, ty = rt.Translation.X, rt.Translation.Y
+        if type(tx) == "number" and type(ty) == "number" then
+            if cached.LastTx == nil or math.abs(tx - cached.LastTx) > 0.5 or math.abs(ty - cached.LastTy) > 0.5 then
+                cached.LastTx, cached.LastTy = tx, ty
+                local dy = (ty < 0.0) and -16.0 or 16.0
+                nameW:SetRenderTranslation({ X = tx, Y = ty + dy })
             end
         end
-    end)
+    end
 end
 
 local function ApplyStylingToBuiltinHudMarker(marker, forceRestyle)
@@ -1290,42 +1300,30 @@ local function ApplyStylingToBuiltinHudMarker(marker, forceRestyle)
     local addr = marker:GetAddress()
     local cached = TrackedHudMarkers[addr]
     local mName = (cached and IsValidMarkerLabel(cached.Name) and cached.Name) or nil
-    if not mName and not (cached and cached.ResolveAttempted) then
+    if not mName then
         mName = ResolveHudMarkerName(marker)
     end
     if cached then
         cached.Widget = marker
-        cached.ResolveAttempted = true
         if IsValidMarkerLabel(mName) then cached.Name = mName end
     else
-        TrackedHudMarkers[addr] = { Widget = marker, Name = IsValidMarkerLabel(mName) and mName or nil, ResolveAttempted = true }
+        TrackedHudMarkers[addr] = { Widget = marker, Name = IsValidMarkerLabel(mName) and mName or nil }
         cached = TrackedHudMarkers[addr]
     end
 
-    -- Capture vanilla OffscreenArrowTexture once
-    if not Core.IsValidObj(CachedArrowTexture) then
-        pcall(function()
-            if Core.IsValidObj(marker.OffscreenArrowTexture) then
-                CachedArrowTexture = marker.OffscreenArrowTexture
-            elseif Core.IsValidObj(marker.OffscreenIndicator) and marker.OffscreenIndicator.Brush then
-                local res = marker.OffscreenIndicator.Brush.ResourceObject
-                if Core.IsValidObj(res) then CachedArrowTexture = res end
-            end
-        end)
+    -- If name wasn't populated yet (e.g. asteroid MarkerContentWidget:SetHUDActor runs right after Construct),
+    -- schedule ONE delayed retry so "Nickel Ore Asteroid" is picked up once DisplayNameText is populated!
+    if not IsValidMarkerLabel(mName) then
+        if not cached.RetryScheduled then
+            cached.RetryScheduled = true
+            ExecuteInGameThreadWithDelay(180, function()
+                if Core.IsValidObj(marker) then
+                    pcall(ApplyStylingToBuiltinHudMarker, marker)
+                end
+            end)
+        end
+        return
     end
-
-    if not HudMarkerDiagLogged then
-        HudMarkerDiagLogged = true
-        DumpClassSchemaOnce("WBP_HUDMarker", marker:GetClass())
-        local dmsCls = Core.IsValidObj(marker.DMSObject) and SafeStr(marker.DMSObject:GetClass():GetFName()) or "nil"
-        local actCls = Core.IsValidObj(marker.Actor) and SafeStr(marker.Actor:GetClass():GetFName()) or "nil"
-        local dtCls = Core.IsValidObj(marker.DistanceText) and SafeStr(marker.DistanceText:GetClass():GetFName()) or "nil"
-        local dtTxt = Core.IsValidObj(marker.DistanceText) and ExtractTextFromWBPText(marker.DistanceText) or ""
-        Core.Log(string.format("[BetterMapMarkers] HUDMarker diag: name='%s' dms=%s actor=%s onScreen=%s dtCls=%s dtTxt='%s'",
-            tostring(mName), dmsCls, actCls, tostring(marker.OnScreen), dtCls, dtTxt))
-    end
-
-    if not IsValidMarkerLabel(mName) then return end
 
     -- 1. Apply custom colour to arrow AND on-screen card ONCE (or when colour changes), skipping asteroid cards!
     local isAst = IsAsteroidMarker(marker, mName)
@@ -1738,24 +1736,44 @@ local function UpdateTrackedPlayerActorPositions()
     local pc = Core.GetLocalPlayerController()
     if not Core.IsValidObj(pc) then return false end
     local anyActive = false
-    local players = StationData.GetAllPlayersInfo and StationData.GetAllPlayersInfo(pc, true) or {}
-    local byName = {}
-    for _, pl in ipairs(players) do
-        local pName = pl and (pl.Name or pl.name) or nil
-        local isLoc = pl and (pl.IsLocal == true or pl.isLocal == true) or false
-        if pName and not isLoc then byName[pName] = pl end
-    end
+    local needSnapshot = false
     for _, entry in pairs(ActiveNativeMarkers) do
         if entry and entry.IsPlayer and Core.IsValidObj(entry.Actor) then
             anyActive = true
-            local pl = byName[entry.PlayerName]
-            local px = pl and (pl.X or pl.x) or nil
-            local py = pl and (pl.Y or pl.y) or nil
-            local pz = pl and (pl.Z or pl.z) or nil
-            if type(px) == "number" and type(py) == "number" and type(pz) == "number" then
+            -- Fast path: read cached PlayerActor directly with ZERO FindAllOf scans!
+            if Core.IsValidObj(entry.PlayerActor) and entry.PlayerActor.K2_GetActorLocation then
                 pcall(function()
-                    entry.Actor:K2_SetActorLocation({ X = px, Y = py, Z = pz }, false, {}, false)
+                    local loc = entry.PlayerActor:K2_GetActorLocation()
+                    if loc and type(loc.X) == "number" then
+                        entry.Actor:K2_SetActorLocation(loc, false, {}, false)
+                    end
                 end)
+            else
+                needSnapshot = true
+            end
+        end
+    end
+    -- Slow fallback ONLY if a tracked player's Actor wasn't cached/replicated (uses cached snapshot, never forceRefresh!)
+    if needSnapshot then
+        local players = StationData.GetAllPlayersInfo and StationData.GetAllPlayersInfo(pc, false) or {}
+        local byName = {}
+        for _, pl in ipairs(players) do
+            local pName = pl and (pl.Name or pl.name) or nil
+            local isLoc = pl and (pl.IsLocal == true or pl.isLocal == true) or false
+            if pName and not isLoc then byName[pName] = pl end
+        end
+        for _, entry in pairs(ActiveNativeMarkers) do
+            if entry and entry.IsPlayer and Core.IsValidObj(entry.Actor) and not Core.IsValidObj(entry.PlayerActor) then
+                local pl = byName[entry.PlayerName]
+                if pl then
+                    if Core.IsValidObj(pl.Actor) then entry.PlayerActor = pl.Actor end
+                    local px, py, pz = pl.X or pl.x, pl.Y or pl.y, pl.Z or pl.z
+                    if type(px) == "number" and type(py) == "number" and type(pz) == "number" then
+                        pcall(function()
+                            entry.Actor:K2_SetActorLocation({ X = px, Y = py, Z = pz }, false, {}, false)
+                        end)
+                    end
+                end
             end
         end
     end
@@ -1780,7 +1798,7 @@ EnsureHudOverlay = function()
     end
 
     if AnyPlayerMarkerEnabled() then
-        local players = StationData.GetAllPlayersInfo and StationData.GetAllPlayersInfo(pc, true) or {}
+        local players = StationData.GetAllPlayersInfo and StationData.GetAllPlayersInfo(pc, false) or {}
         for _, pl in ipairs(players) do
             local pName = pl and (pl.Name or pl.name) or nil
             local isLoc = pl and (pl.IsLocal == true or pl.isLocal == true) or false
@@ -1792,7 +1810,7 @@ EnsureHudOverlay = function()
                     desired["pl:" .. pName] = {
                         name = pName, x = px, y = py, z = pz,
                         color = GetMarkerColor("player:" .. pName, DEFAULT_PLAYER_COLOR),
-                        isPlayer = true, playerName = pName,
+                        isPlayer = true, playerName = pName, playerActor = pl.Actor,
                     }
                 end
             end
@@ -1814,6 +1832,7 @@ EnsureHudOverlay = function()
         if existing and Core.IsValidObj(existing.Actor) and Core.IsValidObj(existing.Marker) then
             existing.Name = spec.name
             existing.Color = spec.color
+            if Core.IsValidObj(spec.playerActor) then existing.PlayerActor = spec.playerActor end
             local addr = existing.Marker:GetAddress()
             -- Preserve NameWidget on existing TrackedHudMarkers entry!
             local th = TrackedHudMarkers[addr] or {}
@@ -1826,7 +1845,7 @@ EnsureHudOverlay = function()
                 if Core.IsValidObj(existing.Marker.MarkerContentWidget) then
                     SetContentWidgetName(existing.Marker.MarkerContentWidget, spec.name)
                 end
-                ApplyStylingToBuiltinHudMarker(existing.Marker)
+                ApplyStylingToBuiltinHudMarker(existing.Marker, true)
             end)
         else
             if existing then DestroySingleNativeMarker(k, mgr) end
@@ -1836,12 +1855,13 @@ EnsureHudOverlay = function()
                 local markerW = CreateNativeMarkerInManager(mgr, actor, spec.name, spec.color)
                 if Core.IsValidObj(markerW) then
                     ActiveNativeMarkers[k] = {
-                        Actor      = actor,
-                        Marker     = markerW,
-                        Name       = spec.name,
-                        Color      = spec.color,
-                        IsPlayer   = spec.isPlayer,
-                        PlayerName = spec.playerName,
+                        Actor       = actor,
+                        Marker      = markerW,
+                        Name        = spec.name,
+                        Color       = spec.color,
+                        IsPlayer    = spec.isPlayer,
+                        PlayerName  = spec.playerName,
+                        PlayerActor = spec.playerActor,
                     }
                 else
                     pcall(function() actor:K2_DestroyActor() end)
@@ -1850,18 +1870,18 @@ EnsureHudOverlay = function()
         end
     end
 
-    -- Start lightweight 100ms position updater only if any live player marker is active
+    -- Start lightweight 250ms position updater only if any live player marker is active (uses cached PlayerActor, zero FindAllOf!)
     if AnyPlayerMarkerEnabled() and not PlayerTrackerPollActive then
         PlayerTrackerPollActive = true
         local function TickPlayers()
             local ok, keep = pcall(UpdateTrackedPlayerActorPositions)
             if ok and keep then
-                ExecuteInGameThreadWithDelay(100, TickPlayers)
+                ExecuteInGameThreadWithDelay(250, TickPlayers)
             else
                 PlayerTrackerPollActive = false
             end
         end
-        ExecuteInGameThreadWithDelay(100, TickPlayers)
+        ExecuteInGameThreadWithDelay(250, TickPlayers)
     end
 end
 
@@ -2223,18 +2243,27 @@ local function EnhanceMapMarkersPanel(panel)
         end)
     end
     if not isAttachedToContainer then
+        if tracked and Core.IsValidObj(tracked.CustomBox) and tracked.WpVersion == State.wpVersion then
+            -- Re-attach existing CustomBox WITHOUT clearing or recreating any children!
+            pcall(function() container:AddChild(tracked.CustomBox) end)
+            return
+        end
         if tracked and tracked.Buttons then
             for _, b in ipairs(tracked.Buttons) do Core.UnregisterWBPButtonClick(b) end
         end
         local cBox = Core.CreateRawWidget(PATHS.VerticalBoxClass, outer)
         if Core.IsValidObj(cBox) then
             pcall(function() container:AddChild(cBox) end)
-            tracked = { Panel = panel, CustomBox = cBox, Buttons = {} }
+            tracked = { Panel = panel, CustomBox = cBox, Buttons = {}, WpVersion = -1 }
             TrackedMapPanels[pAddr] = tracked
         end
     end
 
     if tracked and Core.IsValidObj(tracked.CustomBox) then
+        if tracked.WpVersion == State.wpVersion then
+            return -- Waypoints unchanged: zero widget destruction/recreation!
+        end
+        tracked.WpVersion = State.wpVersion
         for _, b in ipairs(tracked.Buttons) do Core.UnregisterWBPButtonClick(b) end
         tracked.Buttons = {}
         pcall(function() if tracked.CustomBox.ClearChildren then tracked.CustomBox:ClearChildren() end end)
@@ -2540,7 +2569,7 @@ function Feature.RegisterHooks()
         end
     )
 
-    -- 3f. Observe BP_MapPawn:SnapViewToObject once to log exact state after native station/ship click!
+    -- 3f. Observe BP_MapPawn:SnapViewToObject once to log exact UDMSMapView.ViewLocation after native station click!
     Core.TryRegisterHook(
         "BMM_MapPawn_SnapViewToObject",
         "/Game/Blueprints/Player/Map/BP_MapPawn.BP_MapPawn_C:SnapViewToObject",
@@ -2550,28 +2579,38 @@ function Feature.RegisterHooks()
             ExecuteInGameThreadWithDelay(80, function()
                 if not Core.IsValidObj(mp) then return end
                 pcall(function()
-                    if Core.IsValidObj(mp.MapView) then DumpClassSchemaOnce("BPO_MapView", mp.MapView:GetClass()) end
                     local loc = mp:K2_GetActorLocation()
                     local tcl = mp.TargetCameraLocation
-                    Core.Log(string.format("[BetterMapMarkers] SnapViewToObject diag: actor=(%.1f,%.1f,%.1f) target=(%.1f,%.1f,%.1f) interp=%s",
+                    local vlStr = "nil"
+                    if Core.IsValidObj(mp.MapView) and mp.MapView.ViewLocation ~= nil then
+                        local vx, vy, vz = Core.GetFPVector(mp.MapView.ViewLocation)
+                        vlStr = string.format("(%.1f,%.1f,%.1f)", vx, vy, vz)
+                    end
+                    Core.Log(string.format("[BetterMapMarkers] SnapViewToObject diag: actor=(%.1f,%.1f,%.1f) target=(%.1f,%.1f,%.1f) vl=%s interp=%s",
                         loc and loc.X or 0, loc and loc.Y or 0, loc and loc.Z or 0,
                         tcl and tcl.X or 0, tcl and tcl.Y or 0, tcl and tcl.Z or 0,
-                        tostring(mp.UseCameraInterp)))
+                        vlStr, tostring(mp.UseCameraInterp)))
                 end)
             end)
         end
     )
 
     -- 4. Native WBP_HUDMarker_C hooks:
-    --    - SetOffscreenRotation runs EVERY FRAME -> ONLY run ultra-fast SyncNameWidgetPositionOnly (zero tree walk, full 120 FPS!)
+    --    - SetOffscreenRotation runs EVERY FRAME -> pass DegreesParam so SyncNameWidgetPositionOnly early-outs if angle unchanged (<0.5 deg)!
     --    - SetOnScreen & Construct run rarely -> run full ApplyStylingToBuiltinHudMarker (tint card + attach NameWidget once)
     Core.TryRegisterHook(
         "BMM_HUDMarker_SetOffscreenRot",
         "/Game/Blueprints/Widgets/HUDs/WBP_HUDMarker.WBP_HUDMarker_C:SetOffscreenRotation",
-        function(Context)
+        function(Context, DegreesParam)
             local marker = Context:get()
-            if Core.IsValidObj(marker) then
-                SyncNameWidgetPositionOnly(marker)
+            if marker and marker:IsValid() then
+                local deg = nil
+                if DegreesParam and DegreesParam.get then
+                    deg = DegreesParam:get()
+                elseif type(DegreesParam) == "number" then
+                    deg = DegreesParam
+                end
+                SyncNameWidgetPositionOnly(marker, deg)
             end
         end
     )
