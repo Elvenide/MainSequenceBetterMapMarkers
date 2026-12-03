@@ -3,7 +3,7 @@
 
 local Core = {}
 
-Core.VERSION = "0.1.0"
+Core.VERSION = "0.1.29"
 
 -- Shared Unreal Engine UMG enum constants (replaces magic integer literals across features)
 Core.VIS = {
@@ -881,7 +881,7 @@ local function EnsureTextInputFocusWatcher()
         end
 
         SyncCharacterInputSuppression(anyFocused)
-        ExecuteInGameThreadWithDelay(anyVisible and 40 or 250, WatcherTick)
+        if not anyVisible and next(TrackedTextInputs) == nil then TextInputWatcherRunning = false return end; ExecuteInGameThreadWithDelay(anyVisible and 40 or 250, WatcherTick)
     end
 
     ExecuteInGameThreadWithDelay(40, WatcherTick)
