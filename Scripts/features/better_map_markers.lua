@@ -743,16 +743,12 @@ local ActiveWpPalWidget = nil
 local WpDialogHadCursor = false
 
 local function IsWorldMapOpen()
+    local pc = Core.GetLocalPlayerController()
+    if not Core.IsValidObj(pc) then return false end
     local open = false
     pcall(function()
-        local okP, poiList = pcall(FindAllOf, "WBP_MapPOIList_C")
-        if okP and poiList then
-            for _, poi in ipairs(poiList) do
-                if Core.IsValidObj(poi) and Core.IsValidObj(poi.MapPawn) then
-                    open = true
-                    return
-                end
-            end
+        if Core.IsValidObj(pc.Pawn) and SafeStr(pc.Pawn:GetClass():GetFName()) == "BP_MapPawn_C" then
+            open = true
         end
     end)
     return open
