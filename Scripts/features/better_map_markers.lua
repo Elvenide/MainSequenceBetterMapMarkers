@@ -1258,8 +1258,41 @@ local function TintMarkerContentCard(mcw, rgb)
     pcall(walk, mcw, 0)
 end
 
--- Lightweight 50ms timer for off-screen NameWidget alignment (ZERO per-frame RegisterHook crossings -> full 120 FPS!)
+-- Zero-allocation 100ms timer for off-screen NameWidget alignment (no per-tick closures or tables -> flat 120 FPS!)
 local OffscreenLabelLoopActive = false
+local ReusableTransVec = { X = 0.0, Y = 0.0 }
+
+local function SyncSingleOffscreenMarker(cached, marker, nameW)
+    if marker.OnScreen ~= false then
+        if cached.LastVis ~= 1 then
+            cached.LastVis = 1
+            nameW:SetVisibility(1)
+        end
+        return
+    end
+    if cached.LastVis ~= 3 then
+        cached.LastVis = 3
+        nameW:SetVisibility(3)
+    end
+    local dt = cached.DistanceText
+    if not dt or not dt:IsValid() then
+        dt = marker.DistanceText
+        cached.DistanceText = dt
+        if not dt or not dt:IsValid() then return end
+    end
+    local rt = dt.RenderTransform
+    if rt and rt.Translation then
+        local tx, ty = rt.Translation.X, rt.Translation.Y
+        if type(tx) == "number" and type(ty) == "number" then
+            if cached.LastTx == nil or math.abs(tx - cached.LastTx) > 0.5 or math.abs(ty - cached.LastTy) > 0.5 then
+                cached.LastTx, cached.LastTy = tx, ty
+                ReusableTransVec.X = tx
+                ReusableTransVec.Y = ty + ((ty < 0.0) and -16.0 or 16.0)
+                nameW:SetRenderTranslation(ReusableTransVec)
+            end
+        end
+    end
+end
 
 local function SyncAllOffscreenNameWidgets()
     local anyValid = false
@@ -1271,55 +1304,26 @@ local function SyncAllOffscreenNameWidgets()
             anyValid = true
             local nameW = cached.NameWidget
             if nameW and nameW:IsValid() then
-                if marker.OnScreen ~= false then
-                    if cached.LastVis ~= 1 then
-                        cached.LastVis = 1
-                        pcall(nameW.SetVisibility, nameW, 1)
-                    end
-                else
-                    if cached.LastVis ~= 3 then
-                        cached.LastVis = 3
-                        pcall(nameW.SetVisibility, nameW, 3)
-                    end
-                    local dt = cached.DistanceText
-                    if not dt or not dt:IsValid() then
-                        dt = marker.DistanceText
-                        cached.DistanceText = dt
-                    end
-                    if dt and dt:IsValid() then
-                        pcall(function()
-                            local rt = dt.RenderTransform
-                            if rt and rt.Translation then
-                                local tx, ty = rt.Translation.X, rt.Translation.Y
-                                if type(tx) == "number" and type(ty) == "number" then
-                                    if cached.LastTx == nil or math.abs(tx - cached.LastTx) > 0.5 or math.abs(ty - cached.LastTy) > 0.5 then
-                                        cached.LastTx, cached.LastTy = tx, ty
-                                        local dy = (ty < 0.0) and -16.0 or 16.0
-                                        nameW:SetRenderTranslation({ X = tx, Y = ty + dy })
-                                    end
-                                end
-                            end
-                        end)
-                    end
-                end
+                pcall(SyncSingleOffscreenMarker, cached, marker, nameW)
             end
         end
     end
     return anyValid
 end
 
+local function TickOffscreenLabels()
+    local ok, keep = pcall(SyncAllOffscreenNameWidgets)
+    if ok and keep then
+        ExecuteInGameThreadWithDelay(100, TickOffscreenLabels)
+    else
+        OffscreenLabelLoopActive = false
+    end
+end
+
 local function EnsureOffscreenLabelLoop()
     if OffscreenLabelLoopActive then return end
     OffscreenLabelLoopActive = true
-    local function TickLabels()
-        local ok, keep = pcall(SyncAllOffscreenNameWidgets)
-        if ok and keep then
-            ExecuteInGameThreadWithDelay(50, TickLabels)
-        else
-            OffscreenLabelLoopActive = false
-        end
-    end
-    ExecuteInGameThreadWithDelay(50, TickLabels)
+    ExecuteInGameThreadWithDelay(100, TickOffscreenLabels)
 end
 
 local function ApplyStylingToBuiltinHudMarker(marker, forceRestyle)
@@ -1897,18 +1901,18 @@ EnsureHudOverlay = function()
         end
     end
 
-    -- Start lightweight 250ms position updater only if any live player marker is active (uses cached PlayerActor, zero FindAllOf!)
+    -- Start lightweight 500ms position updater only if any live player marker is active (uses cached PlayerActor, zero FindAllOf!)
     if AnyPlayerMarkerEnabled() and not PlayerTrackerPollActive then
         PlayerTrackerPollActive = true
         local function TickPlayers()
             local ok, keep = pcall(UpdateTrackedPlayerActorPositions)
             if ok and keep then
-                ExecuteInGameThreadWithDelay(250, TickPlayers)
+                ExecuteInGameThreadWithDelay(500, TickPlayers)
             else
                 PlayerTrackerPollActive = false
             end
         end
-        ExecuteInGameThreadWithDelay(250, TickPlayers)
+        ExecuteInGameThreadWithDelay(500, TickPlayers)
     end
 end
 
@@ -1998,28 +2002,33 @@ local function NavigateWorldMapToLocation(wx, wy, wz)
                 local mv = mp.MapView
                 local curLoc = mp.K2_GetActorLocation and mp:K2_GetActorLocation() or { X = 0, Y = 0, Z = 0 }
 
-                -- EXACT verified formula from UDMSMapView::SnapViewToObject:
-                -- ViewLocation (Q16.16 FFPVector) = (TargetWorld_cm - UnscaledOffset_cm) * 0.01 (meters relative to CenterChunk!)
+                -- Call C++ UDMSMapView::AddCameraOffset(FFPVector) with the exact Q16.16 fixed-point delta!
+                -- (Nested struct writes like vl.X.Value = ... only mutate a Lua copy in UE4SS, whereas AddCameraOffset updates C++ directly!)
                 local vlInfo = "none"
-                if Core.IsValidObj(mv) and mv.ViewLocation ~= nil then
-                    pcall(function()
+                if Core.IsValidObj(mv) and mv.ViewLocation ~= nil and mv.AddCameraOffset then
+                    local okAdd, errAdd = pcall(function()
                         local unscaled = mv.GetUnscaledOffset and mv:GetUnscaledOffset() or nil
                         local ox = (unscaled and tonumber(unscaled.X)) or 0.0
                         local oy = (unscaled and tonumber(unscaled.Y)) or 0.0
                         local oz = (unscaled and tonumber(unscaled.Z)) or 0.0
-                        local vlX = (targetWX - ox) * 0.01
-                        local vlY = (targetWY - oy) * 0.01
-                        local vlZ = (targetWZ - oz) * 0.01
-                        local vl = mv.ViewLocation
-                        if type(vl.X) == "number" then
-                            vl.X, vl.Y, vl.Z = vlX, vlY, vlZ
-                        else
-                            vl.X.Value = math.floor(vlX * 65536.0 + 0.5)
-                            vl.Y.Value = math.floor(vlY * 65536.0 + 0.5)
-                            vl.Z.Value = math.floor(vlZ * 65536.0 + 0.5)
-                        end
-                        vlInfo = string.format("(%.1f,%.1f,%.1f)", vlX, vlY, vlZ)
+                        local targetVlX = (targetWX - ox) * 0.01
+                        local targetVlY = (targetWY - oy) * 0.01
+                        local targetVlZ = (targetWZ - oz) * 0.01
+                        local curVlX, curVlY, curVlZ = Core.GetFPVector(mv.ViewLocation)
+                        local dX, dY, dZ = targetVlX - curVlX, targetVlY - curVlY, targetVlZ - curVlZ
+                        local fpDelta = {
+                            X = { Value = math.floor(dX * 65536.0 + 0.5) },
+                            Y = { Value = math.floor(dY * 65536.0 + 0.5) },
+                            Z = { Value = math.floor(dZ * 65536.0 + 0.5) },
+                        }
+                        mv:AddCameraOffset(fpDelta)
+                        local afterX, afterY, afterZ = Core.GetFPVector(mv.ViewLocation)
+                        vlInfo = string.format("before=(%.1f,%.1f,%.1f) delta=(%.1f,%.1f,%.1f) after=(%.1f,%.1f,%.1f)",
+                            curVlX, curVlY, curVlZ, dX, dY, dZ, afterX, afterY, afterZ)
                     end)
+                    if not okAdd then
+                        vlInfo = "AddCameraOffset_err=" .. tostring(errAdd)
+                    end
                 end
 
                 Core.Log(string.format("[BetterMapMarkers] MapNav: scale=%.6f curMap=(%.1f,%.1f,%.1f) targetMap=(%.1f,%.1f,%.1f) vl=%s",
