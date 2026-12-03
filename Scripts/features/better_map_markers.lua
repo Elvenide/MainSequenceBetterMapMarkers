@@ -751,28 +751,44 @@ end
 local function ResolveHudMarkerName(marker)
     if not Core.IsValidObj(marker) then return nil end
     local name = nil
-    pcall(function()
-        local obj = marker.DMSObject
-        if Core.IsValidObj(obj) then
-            -- Main Sequence stores Station & Ship names on obj.Blueprint.DisplayName!
-            if Core.IsValidObj(obj.Blueprint) then
-                local bpName = SafeStr(obj.Blueprint.DisplayName)
+    local function tryObj(obj)
+        if not Core.IsValidObj(obj) or name then return end
+        -- Note: obj.Blueprint is a UStruct (NOT a UObject!), so NEVER guard it with Core.IsValidObj!
+        pcall(function()
+            local bp = obj.Blueprint
+            if bp ~= nil then
+                local bpName = SafeStr(bp.DisplayName)
                 if bpName ~= "" then name = bpName end
             end
-            if not name and StationData.GetStationDisplayName then
+        end)
+        if not name and StationData.GetStationDisplayName then
+            pcall(function()
                 local sn = StationData.GetStationDisplayName(obj)
                 if type(sn) == "string" and sn ~= "" and sn ~= "Station" then name = sn end
-            end
-            if not name then
+            end)
+        end
+        if not name then
+            pcall(function()
                 for _, prop in ipairs({ "DisplayName", "Name", "ShipName", "StationName", "PlayerName" }) do
                     local v = SafeStr(obj[prop])
                     if v ~= "" then name = v break end
                 end
-            end
+            end)
         end
-    end)
+    end
+
+    pcall(function() tryObj(marker.DMSObject) end)
     if not name then
-        -- Walk MarkerContentWidget subtree for the first non-distance label
+        pcall(function()
+            local a = marker.Actor
+            if Core.IsValidObj(a) then
+                if a.GetSimulationObject then tryObj(a:GetSimulationObject()) end
+                if not name and a.SimulationObject then tryObj(a.SimulationObject) end
+                if not name then tryObj(a) end
+            end
+        end)
+    end
+    if not name then
         pcall(function()
             local mcw = marker.MarkerContentWidget
             if Core.IsValidObj(mcw) then
@@ -813,19 +829,24 @@ local function ApplyStylingToBuiltinHudMarker(marker)
     local mName = (cached and cached.Name) or ResolveHudMarkerName(marker)
     TrackedHudMarkers[addr] = { Widget = marker, Name = mName }
 
-    -- Capture vanilla OffscreenArrowTexture once for custom HUD markers
+    -- Capture vanilla OffscreenArrowTexture once from OffscreenArrowTexture or OffscreenIndicator.Brush.ResourceObject
     if not Core.IsValidObj(CachedArrowTexture) then
         pcall(function()
             if Core.IsValidObj(marker.OffscreenArrowTexture) then
                 CachedArrowTexture = marker.OffscreenArrowTexture
+            elseif Core.IsValidObj(marker.OffscreenIndicator) and marker.OffscreenIndicator.Brush then
+                local res = marker.OffscreenIndicator.Brush.ResourceObject
+                if Core.IsValidObj(res) then CachedArrowTexture = res end
             end
         end)
     end
 
     if not HudMarkerDiagLogged then
         HudMarkerDiagLogged = true
-        Core.Log(string.format("[BetterMapMarkers] HUDMarker diag: name='%s' onScreen=%s hasSetColour=%s hasDist=%s",
-            tostring(mName), tostring(marker.OnScreen), tostring(marker["Set Colour"] ~= nil), tostring(Core.IsValidObj(marker.DistanceText))))
+        local dmsCls = Core.IsValidObj(marker.DMSObject) and SafeStr(marker.DMSObject:GetClass():GetFName()) or "nil"
+        local actCls = Core.IsValidObj(marker.Actor) and SafeStr(marker.Actor:GetClass():GetFName()) or "nil"
+        Core.Log(string.format("[BetterMapMarkers] HUDMarker diag: name='%s' dms=%s actor=%s onScreen=%s hasTex=%s",
+            tostring(mName), dmsCls, actCls, tostring(marker.OnScreen), tostring(Core.IsValidObj(CachedArrowTexture))))
     end
 
     if not mName or mName == "" then return end
@@ -1177,8 +1198,16 @@ local function NavigateWorldMapToLocation(wx, wy, wz)
             for _, poi in ipairs(poiList) do
                 if Core.IsValidObj(poi) and Core.IsValidObj(poi.MapPawn) then
                     local mp = poi.MapPawn
+                    -- Preserve current World Map altitude/zoom (never drop camera inside the station!)
+                    local targetZ = wz + 120000.0
+                    if mp.K2_GetActorLocation then
+                        local curLoc = mp:K2_GetActorLocation()
+                        if curLoc and type(curLoc.Z) == "number" then
+                            targetZ = math.max(wz + 80000.0, curLoc.Z)
+                        end
+                    end
                     if mp.K2_SetActorLocation then
-                        mp:K2_SetActorLocation({ X = wx, Y = wy, Z = wz }, false, {}, false)
+                        mp:K2_SetActorLocation({ X = wx, Y = wy, Z = targetZ }, false, {}, false)
                         return
                     end
                 end
@@ -1436,7 +1465,8 @@ local function EnhanceMapMarkersPanel(panel)
                 end)
                 if Core.IsValidObj(rowHBox) then
                     local eOuter = Core.GetWidgetOuter(entry)
-                    local editBox, editBtn = CreateOverlayButton(entry, pc, eOuter, "✎", MakeLinearColor(wp.color or DEFAULT_WP_COLOR, 1.0), 22.0, 22.0, function()
+                    -- Use ASCII "E" (Main Sequence's UI font doesn't include Unicode pencil glyph) tinted with waypoint colour
+                    local editBox, editBtn = CreateOverlayButton(entry, pc, eOuter, "E", MakeLinearColor(wp.color or DEFAULT_WP_COLOR, 0.90), 22.0, 22.0, function()
                         OpenWaypointDialog(wp)
                     end)
                     if Core.IsValidObj(editBox) then
@@ -1581,12 +1611,14 @@ function Feature.RegisterHooks()
                 if type(CheckedParam) == "boolean" then isChecked = CheckedParam
                 elseif CheckedParam and CheckedParam.get then isChecked = (CheckedParam:get() == true) end
             end)
+            -- Update state SYNCHRONOUSLY so if the native Blueprint triggers RefreshList immediately,
+            -- the rebuilt checkbox already reflects the new toggled state!
+            if pName then
+                State.playerEnabled[pName] = (isChecked ~= nil) and isChecked or (not (State.playerEnabled[pName] == true))
+            elseif wp then
+                wp.enabled = (isChecked ~= nil) and isChecked or (not (wp.enabled ~= false))
+            end
             ExecuteInGameThreadWithDelay(10, function()
-                if pName then
-                    State.playerEnabled[pName] = (isChecked ~= nil) and isChecked or (not (State.playerEnabled[pName] == true))
-                elseif wp then
-                    wp.enabled = (isChecked ~= nil) and isChecked or (not (wp.enabled ~= false))
-                end
                 SaveStateToDisk()
                 EnsureHudOverlay()
             end)
