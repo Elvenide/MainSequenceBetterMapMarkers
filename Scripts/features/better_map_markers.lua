@@ -534,13 +534,27 @@ local function OpenWaypointDialog(existingWp)
     local pc = Core.GetLocalPlayerController()
     if not Core.IsValidObj(pc) then return end
 
+    -- (3) Place new waypoints at the camera's exact position (not the player's feet!)
     local wx, wy, wz = 0.0, 0.0, 0.0
     if existingWp then
         wx, wy, wz = existingWp.x, existingWp.y, existingWp.z
-    elseif Core.IsValidObj(pc.Pawn) then
-        local okL, loc = pcall(function() return pc.Pawn:K2_GetActorLocation() end)
-        if okL and loc then
-            wx, wy, wz = tonumber(loc.X) or 0.0, tonumber(loc.Y) or 0.0, tonumber(loc.Z) or 0.0
+    else
+        local gotCam = false
+        pcall(function()
+            local camMgr = pc.PlayerCameraManager
+            if Core.IsValidObj(camMgr) and camMgr.GetCameraLocation then
+                local cloc = camMgr:GetCameraLocation()
+                if cloc and type(cloc.X) == "number" then
+                    wx, wy, wz = cloc.X, cloc.Y or 0.0, cloc.Z or 0.0
+                    gotCam = true
+                end
+            end
+        end)
+        if not gotCam and Core.IsValidObj(pc.Pawn) then
+            local okL, loc = pcall(function() return pc.Pawn:K2_GetActorLocation() end)
+            if okL and loc then
+                wx, wy, wz = tonumber(loc.X) or 0.0, tonumber(loc.Y) or 0.0, tonumber(loc.Z) or 0.0
+            end
         end
     end
 
@@ -740,12 +754,17 @@ local function ResolveHudMarkerName(marker)
     pcall(function()
         local obj = marker.DMSObject
         if Core.IsValidObj(obj) then
-            if StationData.GetStationDisplayName then
+            -- Main Sequence stores Station & Ship names on obj.Blueprint.DisplayName!
+            if Core.IsValidObj(obj.Blueprint) then
+                local bpName = SafeStr(obj.Blueprint.DisplayName)
+                if bpName ~= "" then name = bpName end
+            end
+            if not name and StationData.GetStationDisplayName then
                 local sn = StationData.GetStationDisplayName(obj)
                 if type(sn) == "string" and sn ~= "" and sn ~= "Station" then name = sn end
             end
             if not name then
-                for _, prop in ipairs({ "DisplayName", "Name", "ShipName", "StationName" }) do
+                for _, prop in ipairs({ "DisplayName", "Name", "ShipName", "StationName", "PlayerName" }) do
                     local v = SafeStr(obj[prop])
                     if v ~= "" then name = v break end
                 end
@@ -753,16 +772,32 @@ local function ResolveHudMarkerName(marker)
         end
     end)
     if not name then
+        -- Walk MarkerContentWidget subtree for the first non-distance label
         pcall(function()
             local mcw = marker.MarkerContentWidget
             if Core.IsValidObj(mcw) then
-                for _, prop in ipairs({ "TitleText", "NameText", "WBP_Text", "Label" }) do
-                    local tw = mcw[prop]
-                    if Core.IsValidObj(tw) and tw.GetText then
-                        local v = SafeStr(tw:GetText())
-                        if v ~= "" then name = v break end
+                local function findFirstLabel(w, depth)
+                    if name or depth > 6 or not Core.IsValidObj(w) then return end
+                    local txt = ExtractTextFromWBPText(w)
+                    if txt ~= "" and not txt:match("^%d+%.?%d*%s*[kKmM]+$") then
+                        name = txt
+                        return
+                    end
+                    if w.GetRootWidget then
+                        local okR, rw = pcall(function() return w:GetRootWidget() end)
+                        if okR and Core.IsValidObj(rw) then findFirstLabel(rw, depth + 1) end
+                    end
+                    if w.GetChildrenCount and w.GetChildAt then
+                        local okN, n = pcall(function() return tonumber(w:GetChildrenCount()) or 0 end)
+                        if okN and n > 0 then
+                            for i = 0, math.min(n, 24) - 1 do
+                                local okC, child = pcall(function() return w:GetChildAt(i) end)
+                                if okC and Core.IsValidObj(child) then findFirstLabel(child, depth + 1) end
+                            end
+                        end
                     end
                 end
+                findFirstLabel(mcw, 0)
             end
         end)
     end
@@ -1133,6 +1168,24 @@ local function WalkChildren(parent, visitor)
 end
 
 local PlayerCheckboxEntries = {} -- entryAddr -> playerName
+local CustomWaypointEntries = {} -- entryAddr -> wp table
+
+local function NavigateWorldMapToLocation(wx, wy, wz)
+    pcall(function()
+        local okP, poiList = pcall(FindAllOf, "WBP_MapPOIList_C")
+        if okP and poiList then
+            for _, poi in ipairs(poiList) do
+                if Core.IsValidObj(poi) and Core.IsValidObj(poi.MapPawn) then
+                    local mp = poi.MapPawn
+                    if mp.K2_SetActorLocation then
+                        mp:K2_SetActorLocation({ X = wx, Y = wy, Z = wz }, false, {}, false)
+                        return
+                    end
+                end
+            end
+        end
+    end)
+end
 
 local function SetNativeCheckBoxState(wbpCheck, checked)
     if not Core.IsValidObj(wbpCheck) then return end
@@ -1344,70 +1397,58 @@ local function EnhanceMapMarkersPanel(panel)
             if Core.IsValidObj(hs) then pcall(function() hs:SetPadding({ Left = 0.0, Top = 6.0, Right = 0.0, Bottom = 4.0 }) end) end
         end
 
+        -- Native WBP_MapObjectEntry_C rows for every custom waypoint (native checkbox, native delete icon, seamless row click)
         for _, wp in ipairs(State.waypoints) do
-            local row = Core.CreateRawWidget(PATHS.HorizontalBoxClass, outer)
-            if Core.IsValidObj(row) then
-                local nameBox, nameBtn = CreateOverlayButton(panel, pc, outer, wp.name, nil, nil, 26.0, function()
-                    OpenWaypointDialog(wp)
-                end)
-                if Core.IsValidObj(nameBox) then
-                    tracked.Buttons[#tracked.Buttons + 1] = nameBtn
-                    local ns = row:AddChildToHorizontalBox(nameBox)
-                    if Core.IsValidObj(ns) then pcall(function() ns:SetSize({ Value = 1.0, SizeRule = 1 }) end) end
-                end
+            local entry = Core.CreateUserWidget(PATHS.MapObjectEntryClass, panel, pc)
+            if Core.IsValidObj(entry) then
+                local eAddr = entry:GetAddress()
+                CustomWaypointEntries[eAddr] = wp
+                EnhancedEntries[eAddr] = { SwatchBtn = entry, Key = "wp:" .. tostring(wp.id) }
 
-                local isOn = (wp.enabled ~= false)
-                local chkBox, chkBtn, chkFill, chkTxt = CreateOverlayButton(
-                    panel, pc, outer, isOn and "X" or "", isOn and UI_COLORS.CheckOn or UI_COLORS.CheckOff, 22.0, 22.0,
-                    function()
-                        wp.enabled = not (wp.enabled ~= false)
-                        SaveStateToDisk()
-                        if Core.IsValidObj(chkFill) then pcall(function() chkFill:SetBrushColor(wp.enabled and UI_COLORS.CheckOn or UI_COLORS.CheckOff) end) end
-                        if Core.IsValidObj(chkTxt) then pcall(function() chkTxt:SetText(Core.MakeText(wp.enabled and "X" or "")) end) end
-                        EnsureHudOverlay()
+                pcall(function()
+                    if Core.IsValidObj(entry.TitleText) then
+                        if entry.TitleText.SetText then entry.TitleText:SetText(Core.MakeText(wp.name))
+                        elseif Core.IsValidObj(entry.TitleText.TextBlock) then entry.TitleText.TextBlock:SetText(Core.MakeText(wp.name)) end
                     end
-                )
-                if Core.IsValidObj(chkBox) then
-                    tracked.Buttons[#tracked.Buttons + 1] = chkBtn
-                    local cs = row:AddChildToHorizontalBox(chkBox)
-                    if Core.IsValidObj(cs) then pcall(function() cs:SetPadding({ Left = 4.0, Top = 2.0, Right = 4.0, Bottom = 2.0 }); cs:SetVerticalAlignment(2) end) end
-                end
-
-                local swBox, swBtn, swFill = CreateOverlayButton(panel, pc, outer, nil, MakeLinearColor(wp.color or DEFAULT_WP_COLOR, 1.0), 22.0, 22.0, function()
-                    OpenPalettePopup("Colour: " .. wp.name, function(rgb)
-                        wp.color = rgb
-                        SaveStateToDisk()
-                        if Core.IsValidObj(swFill) then
-                            pcall(function()
-                                swFill:SetBrushColor(MakeLinearColor(rgb, 1.0))
-                                if swFill.InvalidateLayoutAndVolatility then swFill:InvalidateLayoutAndVolatility() end
-                            end)
+                    if Core.IsValidObj(entry.WBP_Toggle_Icon) then entry.WBP_Toggle_Icon:SetVisibility(1) end
+                    if Core.IsValidObj(entry.WBP_CheckBox) then
+                        entry.WBP_CheckBox:SetVisibility(0)
+                        SetNativeCheckBoxState(entry.WBP_CheckBox, wp.enabled ~= false)
+                        if Core.IsValidObj(entry.WBP_CheckBox.Slot) then
+                            entry.WBP_CheckBox.Slot:SetPadding({ Left = 4.0, Top = 0.0, Right = 4.0, Bottom = 0.0 })
                         end
+                    end
+                    if Core.IsValidObj(entry.DeleteButton) then
+                        entry.DeleteButton:SetVisibility(0)
+                    end
+                end)
+
+                local rowHBox = nil
+                pcall(function()
+                    local cur = Core.IsValidObj(entry.WBP_CheckBox) and entry.WBP_CheckBox or entry.TitleText
+                    for _ = 1, 5 do
+                        if not Core.IsValidObj(cur) or not cur.GetParent then break end
+                        local p = cur:GetParent()
+                        if not Core.IsValidObj(p) then break end
+                        if SafeStr(p:GetClass():GetFName()) == "HorizontalBox" then rowHBox = p break end
+                        cur = p
+                    end
+                end)
+                if Core.IsValidObj(rowHBox) then
+                    local eOuter = Core.GetWidgetOuter(entry)
+                    local editBox, editBtn = CreateOverlayButton(entry, pc, eOuter, "✎", MakeLinearColor(wp.color or DEFAULT_WP_COLOR, 1.0), 22.0, 22.0, function()
+                        OpenWaypointDialog(wp)
                     end)
-                end)
-                if Core.IsValidObj(swBox) then
-                    tracked.Buttons[#tracked.Buttons + 1] = swBtn
-                    local ss = row:AddChildToHorizontalBox(swBox)
-                    if Core.IsValidObj(ss) then pcall(function() ss:SetPadding({ Left = 2.0, Top = 2.0, Right = 4.0, Bottom = 2.0 }); ss:SetVerticalAlignment(2) end) end
-                end
-
-                local delBox, delBtn = CreateOverlayButton(panel, pc, outer, "X", UI_COLORS.DangerRed, 22.0, 22.0, function()
-                    for i = #State.waypoints, 1, -1 do
-                        if State.waypoints[i].id == wp.id then
-                            table.remove(State.waypoints, i)
-                            break
+                    if Core.IsValidObj(editBox) then
+                        tracked.Buttons[#tracked.Buttons + 1] = editBtn
+                        local es = rowHBox:AddChildToHorizontalBox(editBox)
+                        if Core.IsValidObj(es) then
+                            pcall(function() es:SetPadding({ Left = 4.0, Top = 2.0, Right = 4.0, Bottom = 2.0 }); es:SetVerticalAlignment(2) end)
                         end
                     end
-                    SaveStateToDisk()
-                    if RefreshAllMapMarkersPanels then pcall(RefreshAllMapMarkersPanels) end
-                end)
-                if Core.IsValidObj(delBox) then
-                    tracked.Buttons[#tracked.Buttons + 1] = delBtn
-                    local ds = row:AddChildToHorizontalBox(delBox)
-                    if Core.IsValidObj(ds) then pcall(function() ds:SetPadding({ Left = 2.0, Top = 2.0, Right = 4.0, Bottom = 2.0 }); ds:SetVerticalAlignment(2) end) end
                 end
 
-                tracked.CustomBox:AddChildToVerticalBox(row)
+                tracked.CustomBox:AddChildToVerticalBox(entry)
             end
         end
     end
@@ -1524,28 +1565,63 @@ function Feature.RegisterHooks()
         end
     )
 
-    -- 3c. Hook native WBP_MapObjectEntry_C checkbox change for Player rows!
+    -- 3c. Hook native WBP_MapObjectEntry_C checkbox, delete, and row-click delegates for Player & Custom Waypoint rows!
     Core.TryRegisterHook(
         "BMM_MapObjectEntry_CheckChanged",
         "/Game/Blueprints/Widgets/HUDs/Map/WBP_MapObjectEntry.WBP_MapObjectEntry_C:BndEvt__WBP_MapObjectEntry_WBP_CheckBox_K2Node_ComponentBoundEvent_3_OnCheckStateChanged__DelegateSignature",
         function(Context, CheckedParam)
             local entry = Context:get()
             if not Core.IsValidObj(entry) then return end
-            local pName = PlayerCheckboxEntries[entry:GetAddress()]
-            if not pName then return end
+            local addr = entry:GetAddress()
+            local pName = PlayerCheckboxEntries[addr]
+            local wp = CustomWaypointEntries[addr]
+            if not pName and not wp then return end
             local isChecked = nil
             pcall(function()
                 if type(CheckedParam) == "boolean" then isChecked = CheckedParam
                 elseif CheckedParam and CheckedParam.get then isChecked = (CheckedParam:get() == true) end
             end)
             ExecuteInGameThreadWithDelay(10, function()
-                if isChecked == nil then
-                    State.playerEnabled[pName] = not (State.playerEnabled[pName] == true)
-                else
-                    State.playerEnabled[pName] = isChecked
+                if pName then
+                    State.playerEnabled[pName] = (isChecked ~= nil) and isChecked or (not (State.playerEnabled[pName] == true))
+                elseif wp then
+                    wp.enabled = (isChecked ~= nil) and isChecked or (not (wp.enabled ~= false))
                 end
                 SaveStateToDisk()
                 EnsureHudOverlay()
+            end)
+        end
+    )
+    Core.TryRegisterHook(
+        "BMM_MapObjectEntry_Delete",
+        "/Game/Blueprints/Widgets/HUDs/Map/WBP_MapObjectEntry.WBP_MapObjectEntry_C:BndEvt__WBP_MapObjectEntry_DeleteButton_K2Node_ComponentBoundEvent_2_OnButtonPressedEvent__DelegateSignature",
+        function(Context)
+            local entry = Context:get()
+            if not Core.IsValidObj(entry) then return end
+            local wp = CustomWaypointEntries[entry:GetAddress()]
+            if not wp then return end
+            ExecuteInGameThreadWithDelay(10, function()
+                for i = #State.waypoints, 1, -1 do
+                    if State.waypoints[i].id == wp.id then
+                        table.remove(State.waypoints, i)
+                        break
+                    end
+                end
+                SaveStateToDisk()
+                if RefreshAllMapMarkersPanels then pcall(RefreshAllMapMarkersPanels) end
+            end)
+        end
+    )
+    Core.TryRegisterHook(
+        "BMM_MapObjectEntry_RowClick",
+        "/Game/Blueprints/Widgets/HUDs/Map/WBP_MapObjectEntry.WBP_MapObjectEntry_C:BndEvt__WBP_MapObjectEntry_Button_K2Node_ComponentBoundEvent_0_OnButtonPressedEvent__DelegateSignature",
+        function(Context)
+            local entry = Context:get()
+            if not Core.IsValidObj(entry) then return end
+            local wp = CustomWaypointEntries[entry:GetAddress()]
+            if not wp then return end
+            ExecuteInGameThreadWithDelay(10, function()
+                NavigateWorldMapToLocation(wp.x, wp.y, wp.z)
             end)
         end
     )
