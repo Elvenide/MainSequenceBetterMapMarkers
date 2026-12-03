@@ -4,7 +4,7 @@
 -- 2. Hooks WBP_HUDMarker_C to tint HUD marker arrows with the chosen color (via native Set Colour)
 --    and append the marker name below the off-screen distance label.
 -- 3. Enables checkboxes & palette color pickers on Player rows in WBP_MapMarkers_C with live HUD tracking.
--- 4. Configurable keybind (default J) to create/edit/delete custom waypoints at the player's exact location,
+-- 4. Configurable keybind (default U) to create/edit/delete custom waypoints at the camera's exact location,
 --    listed in a Custom Waypoints section at the bottom of WBP_MapMarkers_C (100% save-safe sidecar JSON).
 
 local Core = require("core")
@@ -16,7 +16,7 @@ local Feature = {
     Description = "Custom marker colors, named HUD arrows, live player markers, and custom save-safe waypoints.",
 }
 
-local DEFAULT_WAYPOINT_KEY = "J"
+local DEFAULT_WAYPOINT_KEY = "U"
 local WAYPOINT_MAPPING     = "BMM_CreateWaypoint"
 
 local PATHS = {
@@ -734,7 +734,7 @@ local function OpenPalettePopup(title, onPicked)
 end
 
 --------------------------------------------------------------------------------
--- Custom Waypoint Create / Edit Modal (Keybind: default J)
+-- Custom Waypoint Create / Edit Modal (Keybind: default U)
 --------------------------------------------------------------------------------
 
 local ActiveWpWin = nil
