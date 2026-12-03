@@ -1570,7 +1570,7 @@ local function UpdateTrackedPlayerActorPositions()
     local pc = Core.GetLocalPlayerController()
     if not Core.IsValidObj(pc) then return false end
     local anyActive = false
-    local players = StationData.GetAllPlayers and StationData.GetAllPlayers(pc) or {}
+    local players = StationData.GetAllPlayersInfo and StationData.GetAllPlayersInfo(pc, true) or {}
     local byName = {}
     for _, pl in ipairs(players) do
         local pName = pl and (pl.Name or pl.name) or nil
@@ -1612,7 +1612,7 @@ EnsureHudOverlay = function()
     end
 
     if AnyPlayerMarkerEnabled() then
-        local players = StationData.GetAllPlayers and StationData.GetAllPlayers(pc) or {}
+        local players = StationData.GetAllPlayersInfo and StationData.GetAllPlayersInfo(pc, true) or {}
         for _, pl in ipairs(players) do
             local pName = pl and (pl.Name or pl.name) or nil
             local isLoc = pl and (pl.IsLocal == true or pl.isLocal == true) or false
@@ -1780,47 +1780,24 @@ local function NavigateWorldMapToLocation(wx, wy, wz)
                     end
                 end)
 
-                local curLoc = mp.K2_GetActorLocation and mp:K2_GetActorLocation() or { X = 0, Y = 0, Z = 0 }
-                local vtName = Core.IsValidObj(mp.ViewTarget) and SafeStr(mp.ViewTarget:GetClass():GetFName()) or "nil"
-                Core.Log(string.format("[BetterMapMarkers] MapNav: cal=%s scale=%.6f vt=%s curMap=(%.1f,%.1f,%.1f) -> targetMap=(%.1f,%.1f,%.1f)",
-                    tostring(calibrated), scale, vtName, curLoc.X or 0, curLoc.Y or 0, curLoc.Z or 0, mapX, mapY, mapZ))
+                if Core.IsValidObj(mp.MapView) then
+                    DumpClassSchemaOnce("BPO_MapView", mp.MapView:GetClass())
+                end
 
-                -- Call BP_MapPawn's exact native FocusObject(Actor) via a short-lived transient Actor at map space
-                -- (using our fixed 3-arg UE5.4+ FinishSpawningActor!), plus update TargetCameraLocation in-place!
-                local pc = Core.GetLocalPlayerController()
-                local gs = Core.GetCDO(PATHS.GameplayStaticsCDO)
-                local actCls = StaticFindObject(PATHS.ActorClass)
-                local focusedViaNative = false
-                if Core.IsValidObj(pc) and Core.IsValidObj(gs) and Core.IsValidObj(actCls) and mp.FocusObject then
-                    pcall(function()
-                        local xf = {
-                            Rotation    = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
-                            Translation = { X = mapX, Y = mapY, Z = mapZ },
-                            Scale3D     = { X = 1.0, Y = 1.0, Z = 1.0 },
-                        }
-                        local tmp = gs:BeginDeferredActorSpawnFromClass(pc, actCls, xf, 1, nil, 0)
-                        if Core.IsValidObj(tmp) then
-                            gs:FinishSpawningActor(tmp, xf, 0)
-                            mp:FocusObject(tmp)
-                            focusedViaNative = true
-                            ExecuteInGameThreadWithDelay(150, function()
-                                if Core.IsValidObj(tmp) and tmp.K2_DestroyActor then
-                                    pcall(tmp.K2_DestroyActor, tmp)
-                                end
-                            end)
-                        end
-                    end)
-                end
-                if not focusedViaNative then
-                    pcall(function()
-                        if mp.TargetCameraLocation ~= nil then
-                            mp.TargetCameraLocation.X = mapX
-                            mp.TargetCameraLocation.Y = mapY
-                            mp.TargetCameraLocation.Z = mapZ
-                        end
-                        mp.UseCameraInterp = true
-                    end)
-                end
+                local curLoc = mp.K2_GetActorLocation and mp:K2_GetActorLocation() or { X = 0, Y = 0, Z = 0 }
+                Core.Log(string.format("[BetterMapMarkers] MapNav: cal=%s scale=%.6f curMap=(%.1f,%.1f,%.1f) -> targetMap=(%.1f,%.1f,%.1f)",
+                    tostring(calibrated), scale, curLoc.X or 0, curLoc.Y or 0, curLoc.Z or 0, mapX, mapY, mapZ))
+
+                -- Smoothly glide BP_MapPawn to targetMap using TargetCameraLocation + UseCameraInterp,
+                -- AND also update MapView / PanningInput state cleanly!
+                pcall(function()
+                    if mp.TargetCameraLocation ~= nil then
+                        mp.TargetCameraLocation.X = mapX
+                        mp.TargetCameraLocation.Y = mapY
+                        mp.TargetCameraLocation.Z = mapZ
+                    end
+                    mp.UseCameraInterp = true
+                end)
                 return
             end
         end
@@ -2358,6 +2335,28 @@ function Feature.RegisterHooks()
             ExecuteInGameThreadWithDelay(150, function()
                 pcall(EnsureHudOverlay)
                 pcall(RefreshAllBuiltinHudMarkers)
+            end)
+        end
+    )
+
+    -- 3f. Observe BP_MapPawn:SnapViewToObject once to log exact state after native station/ship click!
+    Core.TryRegisterHook(
+        "BMM_MapPawn_SnapViewToObject",
+        "/Game/Blueprints/Player/Map/BP_MapPawn.BP_MapPawn_C:SnapViewToObject",
+        function(Context)
+            local mp = Context:get()
+            if not Core.IsValidObj(mp) then return end
+            ExecuteInGameThreadWithDelay(80, function()
+                if not Core.IsValidObj(mp) then return end
+                pcall(function()
+                    if Core.IsValidObj(mp.MapView) then DumpClassSchemaOnce("BPO_MapView", mp.MapView:GetClass()) end
+                    local loc = mp:K2_GetActorLocation()
+                    local tcl = mp.TargetCameraLocation
+                    Core.Log(string.format("[BetterMapMarkers] SnapViewToObject diag: actor=(%.1f,%.1f,%.1f) target=(%.1f,%.1f,%.1f) interp=%s",
+                        loc and loc.X or 0, loc and loc.Y or 0, loc and loc.Z or 0,
+                        tcl and tcl.X or 0, tcl and tcl.Y or 0, tcl and tcl.Z or 0,
+                        tostring(mp.UseCameraInterp)))
+                end)
             end)
         end
     )
