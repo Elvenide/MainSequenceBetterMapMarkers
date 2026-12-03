@@ -1227,7 +1227,12 @@ local function ApplyStylingToBuiltinHudMarker(marker)
         end)
     end
 
-    -- 2. Dedicated sibling NameText widget below DistanceText so SetDistance can NEVER overwrite it!
+    -- 1b. For our custom waypoints & live player markers, replace "Unspecified" on the native on-screen card with mName!
+    if cached and cached.IsCustom and Core.IsValidObj(marker.MarkerContentWidget) then
+        pcall(SetContentWidgetName, marker.MarkerContentWidget, mName)
+    end
+
+    -- 2. Dedicated sibling NameText widget next to DistanceText so SetDistance can NEVER overwrite it!
     pcall(function()
         if not Core.IsValidObj(marker.DistanceText) then return end
         local dt = marker.DistanceText
@@ -1280,17 +1285,18 @@ local function ApplyStylingToBuiltinHudMarker(marker)
             end
             if marker.OnScreen == false then
                 nameW:SetVisibility(3) -- HitTestInvisible
-                -- Keep NameWidget tightly aligned directly below DistanceText (16px line height, no extra padding gap!)
-                if cached.NameParentCls == "CanvasPanel" and Core.IsValidObj(dt.Slot) and Core.IsValidObj(nameW.Slot) then
-                    local okPos, pos = pcall(function() return dt.Slot:GetPosition() end)
-                    if okPos and pos and type(pos.X) == "number" and type(pos.Y) == "number" then
-                        nameW.Slot:SetPosition({ X = pos.X, Y = pos.Y + 16.0 })
-                    end
-                end
+                -- Offset AWAY from the arrow so NameWidget NEVER overlaps OffscreenIndicator at any 360-deg angle!
                 if dt.RenderTransform and dt.RenderTransform.Translation and nameW.SetRenderTranslation then
                     local tr = dt.RenderTransform.Translation
                     if type(tr.X) == "number" and type(tr.Y) == "number" then
-                        nameW:SetRenderTranslation({ X = tr.X, Y = tr.Y + 16.0 })
+                        local dy = (tr.Y < 0.0) and -16.0 or 16.0
+                        nameW:SetRenderTranslation({ X = tr.X, Y = tr.Y + dy })
+                    end
+                elseif cached.NameParentCls == "CanvasPanel" and Core.IsValidObj(dt.Slot) and Core.IsValidObj(nameW.Slot) then
+                    local okPos, pos = pcall(function() return dt.Slot:GetPosition() end)
+                    if okPos and pos and type(pos.X) == "number" and type(pos.Y) == "number" then
+                        local dy = (pos.Y < 0.0) and -16.0 or 16.0
+                        nameW.Slot:SetPosition({ X = pos.X, Y = pos.Y + dy })
                     end
                 end
             else
@@ -1493,7 +1499,13 @@ local function CreateNativeMarkerInManager(mgr, actor, displayName, rgb)
 
     if Core.IsValidObj(created) then
         local addr = created:GetAddress()
-        TrackedHudMarkers[addr] = { Widget = created, Name = displayName, CustomColor = rgb, IsCustom = true }
+        -- Preserve any NameWidget already attached during Construct so we NEVER create a duplicate name label!
+        local existing = TrackedHudMarkers[addr] or {}
+        existing.Widget = created
+        existing.Name = displayName
+        existing.CustomColor = rgb
+        existing.IsCustom = true
+        TrackedHudMarkers[addr] = existing
         pcall(function()
             if created["Set Lifetime"] then created["Set Lifetime"](created, 0.0) end
             created.LifetimeEnd = builtinLifetimeEnd
@@ -1561,15 +1573,20 @@ local function UpdateTrackedPlayerActorPositions()
     local players = StationData.GetAllPlayers and StationData.GetAllPlayers(pc) or {}
     local byName = {}
     for _, pl in ipairs(players) do
-        if pl and not pl.isLocal and pl.name then byName[pl.name] = pl end
+        local pName = pl and (pl.Name or pl.name) or nil
+        local isLoc = pl and (pl.IsLocal == true or pl.isLocal == true) or false
+        if pName and not isLoc then byName[pName] = pl end
     end
     for _, entry in pairs(ActiveNativeMarkers) do
         if entry and entry.IsPlayer and Core.IsValidObj(entry.Actor) then
             anyActive = true
             local pl = byName[entry.PlayerName]
-            if pl and type(pl.x) == "number" and type(pl.y) == "number" and type(pl.z) == "number" then
+            local px = pl and (pl.X or pl.x) or nil
+            local py = pl and (pl.Y or pl.y) or nil
+            local pz = pl and (pl.Z or pl.z) or nil
+            if type(px) == "number" and type(py) == "number" and type(pz) == "number" then
                 pcall(function()
-                    entry.Actor:K2_SetActorLocation({ X = pl.x, Y = pl.y, Z = pl.z }, false, {}, false)
+                    entry.Actor:K2_SetActorLocation({ X = px, Y = py, Z = pz }, false, {}, false)
                 end)
             end
         end
@@ -1597,12 +1614,17 @@ EnsureHudOverlay = function()
     if AnyPlayerMarkerEnabled() then
         local players = StationData.GetAllPlayers and StationData.GetAllPlayers(pc) or {}
         for _, pl in ipairs(players) do
-            if pl and not pl.isLocal and pl.name and State.playerEnabled[pl.name] == true then
-                if type(pl.x) == "number" and type(pl.y) == "number" and type(pl.z) == "number" then
-                    desired["pl:" .. pl.name] = {
-                        name = pl.name, x = pl.x, y = pl.y, z = pl.z,
-                        color = GetMarkerColor("player:" .. pl.name, DEFAULT_PLAYER_COLOR),
-                        isPlayer = true, playerName = pl.name,
+            local pName = pl and (pl.Name or pl.name) or nil
+            local isLoc = pl and (pl.IsLocal == true or pl.isLocal == true) or false
+            local px = pl and (pl.X or pl.x) or nil
+            local py = pl and (pl.Y or pl.y) or nil
+            local pz = pl and (pl.Z or pl.z) or nil
+            if pName and not isLoc and State.playerEnabled[pName] == true then
+                if type(px) == "number" and type(py) == "number" and type(pz) == "number" then
+                    desired["pl:" .. pName] = {
+                        name = pName, x = px, y = py, z = pz,
+                        color = GetMarkerColor("player:" .. pName, DEFAULT_PLAYER_COLOR),
+                        isPlayer = true, playerName = pName,
                     }
                 end
             end
@@ -1625,7 +1647,13 @@ EnsureHudOverlay = function()
             existing.Name = spec.name
             existing.Color = spec.color
             local addr = existing.Marker:GetAddress()
-            TrackedHudMarkers[addr] = { Widget = existing.Marker, Name = spec.name, CustomColor = spec.color, IsCustom = true }
+            -- Preserve NameWidget on existing TrackedHudMarkers entry!
+            local th = TrackedHudMarkers[addr] or {}
+            th.Widget = existing.Marker
+            th.Name = spec.name
+            th.CustomColor = spec.color
+            th.IsCustom = true
+            TrackedHudMarkers[addr] = th
             pcall(function()
                 if Core.IsValidObj(existing.Marker.MarkerContentWidget) then
                     SetContentWidgetName(existing.Marker.MarkerContentWidget, spec.name)
@@ -1753,19 +1781,46 @@ local function NavigateWorldMapToLocation(wx, wy, wz)
                 end)
 
                 local curLoc = mp.K2_GetActorLocation and mp:K2_GetActorLocation() or { X = 0, Y = 0, Z = 0 }
-                Core.Log(string.format("[BetterMapMarkers] MapNav: cal=%s scale=%.6f curMap=(%.1f,%.1f,%.1f) -> targetMap=(%.1f,%.1f,%.1f)",
-                    tostring(calibrated), scale, curLoc.X or 0, curLoc.Y or 0, curLoc.Z or 0, mapX, mapY, mapZ))
+                local vtName = Core.IsValidObj(mp.ViewTarget) and SafeStr(mp.ViewTarget:GetClass():GetFName()) or "nil"
+                Core.Log(string.format("[BetterMapMarkers] MapNav: cal=%s scale=%.6f vt=%s curMap=(%.1f,%.1f,%.1f) -> targetMap=(%.1f,%.1f,%.1f)",
+                    tostring(calibrated), scale, vtName, curLoc.X or 0, curLoc.Y or 0, curLoc.Z or 0, mapX, mapY, mapZ))
 
-                -- Mutate TargetCameraLocation's FVector fields IN-PLACE and enable UseCameraInterp so BP_MapPawn:ReceiveTick
-                -- smoothly glides to the waypoint inside Sector bounds (and subsequent pan/zoom stays right there!).
-                pcall(function()
-                    if mp.TargetCameraLocation ~= nil then
-                        mp.TargetCameraLocation.X = mapX
-                        mp.TargetCameraLocation.Y = mapY
-                        mp.TargetCameraLocation.Z = mapZ
-                    end
-                    mp.UseCameraInterp = true
-                end)
+                -- Call BP_MapPawn's exact native FocusObject(Actor) via a short-lived transient Actor at map space
+                -- (using our fixed 3-arg UE5.4+ FinishSpawningActor!), plus update TargetCameraLocation in-place!
+                local pc = Core.GetLocalPlayerController()
+                local gs = Core.GetCDO(PATHS.GameplayStaticsCDO)
+                local actCls = StaticFindObject(PATHS.ActorClass)
+                local focusedViaNative = false
+                if Core.IsValidObj(pc) and Core.IsValidObj(gs) and Core.IsValidObj(actCls) and mp.FocusObject then
+                    pcall(function()
+                        local xf = {
+                            Rotation    = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
+                            Translation = { X = mapX, Y = mapY, Z = mapZ },
+                            Scale3D     = { X = 1.0, Y = 1.0, Z = 1.0 },
+                        }
+                        local tmp = gs:BeginDeferredActorSpawnFromClass(pc, actCls, xf, 1, nil, 0)
+                        if Core.IsValidObj(tmp) then
+                            gs:FinishSpawningActor(tmp, xf, 0)
+                            mp:FocusObject(tmp)
+                            focusedViaNative = true
+                            ExecuteInGameThreadWithDelay(150, function()
+                                if Core.IsValidObj(tmp) and tmp.K2_DestroyActor then
+                                    pcall(tmp.K2_DestroyActor, tmp)
+                                end
+                            end)
+                        end
+                    end)
+                end
+                if not focusedViaNative then
+                    pcall(function()
+                        if mp.TargetCameraLocation ~= nil then
+                            mp.TargetCameraLocation.X = mapX
+                            mp.TargetCameraLocation.Y = mapY
+                            mp.TargetCameraLocation.Z = mapZ
+                        end
+                        mp.UseCameraInterp = true
+                    end)
+                end
                 return
             end
         end
