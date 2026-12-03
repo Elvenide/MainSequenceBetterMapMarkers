@@ -1159,6 +1159,86 @@ end
 local HudMarkerDiagLogged = false
 local TrackedDistanceTexts = {} -- distanceTextAddr -> markerName (for O(1) WBP_Text_C:SetText name injection!)
 
+local function IsAsteroidMarker(marker, mName)
+    if type(mName) == "string" and mName:lower():find("asteroid", 1, true) then return true end
+    local isAst = false
+    pcall(function()
+        if Core.IsValidObj(marker) then
+            local objs = { marker.DMSObject }
+            if Core.IsValidObj(marker.Actor) then
+                objs[#objs + 1] = marker.Actor.SaveableObject
+                objs[#objs + 1] = marker.Actor.SimObject
+            end
+            for _, o in ipairs(objs) do
+                if Core.IsValidObj(o) then
+                    local cn = SafeStr(o:GetClass():GetFName()):lower()
+                    if cn:find("asteroid", 1, true) or cn:find("resource", 1, true) then
+                        isAst = true
+                        return
+                    end
+                end
+            end
+        end
+    end)
+    return isAst
+end
+
+local function TintMarkerContentCard(mcw, rgb)
+    if not (Core.IsValidObj(mcw) and rgb) then return end
+    local lc = MakeLinearColor(rgb, 1.0)
+    local bgCol = { R = (rgb.R or 0.4) * 0.22, G = (rgb.G or 0.7) * 0.22, B = (rgb.B or 1.0) * 0.22, A = 0.75 }
+    local white = { R = 1.0, G = 1.0, B = 1.0, A = 1.0 }
+    local visited = {}
+    local function walk(w, depth)
+        if depth > 8 or not Core.IsValidObj(w) then return end
+        local a = w:GetAddress()
+        if visited[a] then return end
+        visited[a] = true
+        local cls = SafeStr(w:GetClass():GetFName())
+        if cls == "Image" then
+            pcall(function()
+                if w.SetColorAndOpacity then w:SetColorAndOpacity(lc) end
+            end)
+        elseif cls == "Border" then
+            pcall(function()
+                if w.SetBrushColor then w:SetBrushColor(bgCol) end
+                if w.SetContentColorAndOpacity then w:SetContentColorAndOpacity(white) end
+            end)
+        elseif cls == "TextBlock" or cls == "WBP_Text_C" then
+            pcall(function()
+                if w.SetColorAndOpacity then
+                    if cls == "TextBlock" then
+                        w:SetColorAndOpacity({ SpecifiedColor = white, ColorUseRule = 0 })
+                    else
+                        w:SetColorAndOpacity(white)
+                    end
+                end
+                if Core.IsValidObj(w.TextBlock) and w.TextBlock.SetColorAndOpacity then
+                    w.TextBlock:SetColorAndOpacity({ SpecifiedColor = white, ColorUseRule = 0 })
+                end
+            end)
+            return -- don't recolor inside text widget
+        end
+        if Core.IsValidObj(w.WidgetTree) and Core.IsValidObj(w.WidgetTree.RootWidget) then
+            walk(w.WidgetTree.RootWidget, depth + 1)
+        end
+        if w.GetRootWidget then
+            local okR, rw = pcall(function() return w:GetRootWidget() end)
+            if okR and Core.IsValidObj(rw) then walk(rw, depth + 1) end
+        end
+        if w.GetChildrenCount and w.GetChildAt then
+            local okN, n = pcall(function() return tonumber(w:GetChildrenCount()) or 0 end)
+            if okN and n > 0 then
+                for i = 0, math.min(n, 32) - 1 do
+                    local okC, child = pcall(function() return w:GetChildAt(i) end)
+                    if okC and Core.IsValidObj(child) then walk(child, depth + 1) end
+                end
+            end
+        end
+    end
+    pcall(walk, mcw, 0)
+end
+
 local function ApplyStylingToBuiltinHudMarker(marker)
     if not Core.IsValidObj(marker) then return end
     local addr = marker:GetAddress()
@@ -1197,15 +1277,16 @@ local function ApplyStylingToBuiltinHudMarker(marker)
 
     if not IsValidMarkerLabel(mName) then return end
 
-    -- Register DistanceText address so WBP_Text_C:SetText injects "\n<mName>" natively on every update!
+    -- Register DistanceText address
     pcall(function()
         if Core.IsValidObj(marker.DistanceText) then
             TrackedDistanceTexts[marker.DistanceText:GetAddress()] = mName
         end
     end)
 
-    -- 1. Apply custom colour (either CustomColor on our native waypoint/player markers, or State.colors[mName])
-    local customCol = (cached and cached.CustomColor) or State.colors[mName]
+    -- 1. Apply custom colour to arrow AND on-screen card (skip asteroid cards, which already tint by ore material!)
+    local isAst = IsAsteroidMarker(marker, mName)
+    local customCol = (not isAst) and ((cached and cached.CustomColor) or State.colors[mName]) or nil
     if customCol then
         local lc = MakeLinearColor(customCol, 1.0)
         pcall(function()
@@ -1218,11 +1299,7 @@ local function ApplyStylingToBuiltinHudMarker(marker)
             end
             local mcw = marker.MarkerContentWidget
             if Core.IsValidObj(mcw) then
-                if mcw["Set Colour"] then mcw["Set Colour"](mcw, lc)
-                elseif mcw.SetColour then mcw:SetColour(lc)
-                elseif mcw.SetColor then mcw:SetColor(lc)
-                elseif mcw.SetColorAndOpacity then mcw:SetColorAndOpacity(lc) end
-                pcall(function() mcw.Colour = lc end)
+                TintMarkerContentCard(mcw, customCol)
             end
         end)
     end
@@ -1814,37 +1891,36 @@ local function NavigateWorldMapToLocation(wx, wy, wz)
                 end)
 
                 local mv = mp.MapView
+                if Core.IsValidObj(mv) and mv:GetClass().GetSuperStruct then
+                    pcall(function()
+                        local sup = mv:GetClass():GetSuperStruct()
+                        if Core.IsValidObj(sup) then DumpClassSchemaOnce("UDMSMapView_Super", sup) end
+                    end)
+                end
                 local curLoc = mp.K2_GetActorLocation and mp:K2_GetActorLocation() or { X = 0, Y = 0, Z = 0 }
                 local curUnscaled = nil
                 if Core.IsValidObj(mv) and mv.GetUnscaledOffset then
                     pcall(function() curUnscaled = mv:GetUnscaledOffset() end)
                 end
 
-                Core.Log(string.format("[BetterMapMarkers] MapNav: scale=%.6f curMap=(%.1f,%.1f,%.1f) unscaled=(%.1f,%.1f,%.1f) -> targetWorld=(%.0f,%.0f,%.0f) targetMap=(%.1f,%.1f,%.1f)",
-                    scale, curLoc.X or 0, curLoc.Y or 0, curLoc.Z or 0,
-                    curUnscaled and curUnscaled.X or 0, curUnscaled and curUnscaled.Y or 0, curUnscaled and curUnscaled.Z or 0,
-                    targetWX, targetWY, targetWZ, mapX, mapY, mapZ))
-
-                -- Update C++ UDMSMapView's WorldOffset via AddCameraOffset so panning/zooming NEVER snaps back!
+                -- Update C++ UDMSMapView's WorldOffset via AddCameraOffset (log exact result!)
+                local addOk, addErr = false, "no_mv"
                 if Core.IsValidObj(mv) then
-                    pcall(function()
+                    addOk, addErr = pcall(function()
                         if curUnscaled and type(curUnscaled.X) == "number" and mv.AddCameraOffset then
                             local dx = targetWX - curUnscaled.X
                             local dy = targetWY - curUnscaled.Y
                             local dz = targetWZ - curUnscaled.Z
                             mv:AddCameraOffset({ X = dx, Y = dy, Z = dz })
-                        elseif mv.WorldOffset ~= nil then
-                            mv.WorldOffset.X = targetWX
-                            mv.WorldOffset.Y = targetWY
-                            mv.WorldOffset.Z = targetWZ
-                            if mv.AddCameraOffset then
-                                mv:AddCameraOffset({ X = 0.0, Y = 0.0, Z = 0.0 })
-                            end
                         end
                     end)
                 end
+                Core.Log(string.format("[BetterMapMarkers] MapNav: scale=%.6f curMap=(%.1f,%.1f,%.1f) unscaled=(%.1f,%.1f,%.1f) targetMap=(%.1f,%.1f,%.1f) addOk=%s(%s)",
+                    scale, curLoc.X or 0, curLoc.Y or 0, curLoc.Z or 0,
+                    curUnscaled and curUnscaled.X or 0, curUnscaled and curUnscaled.Y or 0, curUnscaled and curUnscaled.Z or 0,
+                    mapX, mapY, mapZ, tostring(addOk), tostring(addErr)))
 
-                -- Also set TargetCameraLocation + UseCameraInterp = true so BP_MapPawn smoothly glides to targetMap!
+                -- Smoothly glide BP_MapPawn to targetMap
                 pcall(function()
                     if mp.TargetCameraLocation ~= nil then
                         mp.TargetCameraLocation.X = mapX
@@ -1937,6 +2013,15 @@ local function EnhanceMapObjectEntry(entry, pc, isPlayerRow)
         end)
     end
     if titleStr == "" then return end
+
+    -- Never show palette color customizability for asteroid/resource markers (they always use base game's ore/white colors)
+    if titleStr:lower():find("asteroid", 1, true) then return end
+    if Core.IsValidObj(so) then
+        local soClsLow = SafeStr(so:GetClass():GetFName()):lower()
+        if soClsLow:find("asteroid", 1, true) or soClsLow:find("resource", 1, true) then
+            return
+        end
+    end
 
     -- (5) Never add a checkbox or colour picker next to the local player's own username!
     if isPlayerRow and IsLocalPlayerNameOrObj(pc, titleStr, so) then
@@ -2270,14 +2355,14 @@ function Feature.RegisterHooks()
         end
     )
 
-    -- 3. Native WBP_MapMarkers_C:RefreshList (fires every time the World Map opens/refreshes!)
+    -- 3. Native WBP_MapMarkers_C:RefreshList (0ms same-frame attach so native checkbox clicks never flicker/pop-in!)
     Core.TryRegisterHook(
         "BMM_MapMarkers_RefreshList",
         "/Game/Blueprints/Widgets/Display/WBP_MapMarkers.WBP_MapMarkers_C:RefreshList",
         function(Context)
             local panel = Context:get()
             if not Core.IsValidObj(panel) then return end
-            ExecuteInGameThreadWithDelay(60, function()
+            ExecuteInGameThread(function()
                 if Core.IsValidObj(panel) then
                     pcall(EnhanceMapMarkersPanel, panel)
                 end
@@ -2285,14 +2370,14 @@ function Feature.RegisterHooks()
         end
     )
 
-    -- 3b. Direct hook on WBP_MapObjectEntry_C:SetObject so every row gets enhanced immediately on creation
+    -- 3b. Direct hook on WBP_MapObjectEntry_C:SetObject (0ms same-frame so rows get enhanced immediately without staggered pop-in)
     Core.TryRegisterHook(
         "BMM_MapObjectEntry_SetObject",
         "/Game/Blueprints/Widgets/HUDs/Map/WBP_MapObjectEntry.WBP_MapObjectEntry_C:SetObject",
         function(Context)
             local entry = Context:get()
             if not Core.IsValidObj(entry) then return end
-            ExecuteInGameThreadWithDelay(40, function()
+            ExecuteInGameThread(function()
                 if not Core.IsValidObj(entry) then return end
                 local pc = Core.GetLocalPlayerController()
                 if not Core.IsValidObj(pc) then return end
