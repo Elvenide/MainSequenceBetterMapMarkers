@@ -661,6 +661,7 @@ local function OpenWaypointDialog(existingWp)
                 State.nextWpId = State.nextWpId + 1
             end
             SaveStateToDisk()
+            Core.Log(string.format("[BetterMapMarkers] Saved waypoint '%s' (total=%d)", wpName, #State.waypoints))
             CloseWaypointDialog()
             if RefreshAllMapMarkersPanels then pcall(RefreshAllMapMarkersPanels) end
             if EnsureHudOverlay then pcall(EnsureHudOverlay) end
@@ -1109,23 +1110,52 @@ end
 
 local EntryLayoutDiagLogged = false
 
+local function ExtractTextFromWBPText(w)
+    if not Core.IsValidObj(w) then return "" end
+    local res = ""
+    pcall(function()
+        if Core.IsValidObj(w.TextBlock) and w.TextBlock.GetText then
+            res = SafeStr(w.TextBlock:GetText())
+        end
+        if res == "" and w.GetText then
+            res = SafeStr(w:GetText())
+        end
+        if res == "" and w.Text ~= nil then
+            res = SafeStr(w.Text)
+        end
+        if res == "" and w.GetRootWidget then
+            local rw = w:GetRootWidget()
+            if Core.IsValidObj(rw) and rw.GetText then
+                res = SafeStr(rw:GetText())
+            end
+        end
+    end)
+    return NormalizeKey(res)
+end
+
 local function EnhanceMapObjectEntry(entry, pc, isPlayerRow)
     if not Core.IsValidObj(entry) then return end
     local addr = entry:GetAddress()
     if EnhancedEntries[addr] and Core.IsValidObj(EnhancedEntries[addr].SwatchBtn) then return end
 
-    local titleStr = ""
-    pcall(function()
-        if Core.IsValidObj(entry.TitleText) then
-            if entry.TitleText.GetText then
-                titleStr = SafeStr(entry.TitleText:GetText())
-            elseif Core.IsValidObj(entry.TitleText.TextBlock) then
-                titleStr = SafeStr(entry.TitleText.TextBlock:GetText())
+    local titleStr = ExtractTextFromWBPText(entry.TitleText)
+    if titleStr == "" then
+        pcall(function()
+            local so = entry["Saveable Object"]
+            if Core.IsValidObj(so) then
+                if StationData.GetStationDisplayName then
+                    local sn = StationData.GetStationDisplayName(so)
+                    if type(sn) == "string" and sn ~= "" and sn ~= "Station" then titleStr = NormalizeKey(sn) end
+                end
+                if titleStr == "" then
+                    for _, prop in ipairs({ "DisplayName", "Name", "PlayerName", "ShipName", "StationName" }) do
+                        local v = SafeStr(so[prop])
+                        if v ~= "" then titleStr = NormalizeKey(v) break end
+                    end
+                end
             end
-        end
-    end)
-    titleStr = NormalizeKey(titleStr)
-    if titleStr == "" then return end
+        end)
+    end
 
     -- Walk up from WBP_CheckBox (or TitleText) to find the enclosing HorizontalBox / GridPanel
     local rowHBox = nil
@@ -1150,9 +1180,10 @@ local function EnhanceMapObjectEntry(entry, pc, isPlayerRow)
     end)
     if not EntryLayoutDiagLogged then
         EntryLayoutDiagLogged = true
-        Core.Log(string.format("[BetterMapMarkers] MapObjectEntry '%s' parentChain=[%s] isPlayer=%s",
+        Core.Log(string.format("[BetterMapMarkers] MapObjectEntry title='%s' parentChain=[%s] isPlayer=%s",
             titleStr, table.concat(chainLog, " -> "), tostring(isPlayerRow)))
     end
+    if titleStr == "" then return end
 
     local targetPanel = rowHBox or rowGrid
     if not Core.IsValidObj(targetPanel) then return end
@@ -1246,10 +1277,24 @@ local function EnhanceMapMarkersPanel(panel)
     end
 
     -- 2. (d) Append / refresh Custom Waypoints section at the bottom of panel.Container
+    -- Note: WBP_MapMarkers_C:RefreshList calls container:ClearChildren(), which detaches CustomBox
+    -- even though CustomBox is still a valid UObject — always verify parent == container!
     local pAddr = panel:GetAddress()
     local tracked = TrackedMapPanels[pAddr]
     local outer = Core.GetWidgetOuter(panel)
-    if not (tracked and Core.IsValidObj(tracked.CustomBox)) then
+    local isAttachedToContainer = false
+    if tracked and Core.IsValidObj(tracked.CustomBox) and tracked.CustomBox.GetParent then
+        pcall(function()
+            local curP = tracked.CustomBox:GetParent()
+            if Core.IsValidObj(curP) and curP:GetAddress() == container:GetAddress() then
+                isAttachedToContainer = true
+            end
+        end)
+    end
+    if not isAttachedToContainer then
+        if tracked and tracked.Buttons then
+            for _, b in ipairs(tracked.Buttons) do Core.UnregisterWBPButtonClick(b) end
+        end
         local cBox = Core.CreateRawWidget(PATHS.VerticalBoxClass, outer)
         if Core.IsValidObj(cBox) then
             pcall(function() container:AddChild(cBox) end)
