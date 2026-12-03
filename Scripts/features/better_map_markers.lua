@@ -564,7 +564,17 @@ local function CreateNativeCheckboxButton(parentWin, pc, outer, getCheckedFn, on
     local bAddr = btn:GetAddress()
     HoverBorderByButton[bAddr] = { Btn = btn, FrameImg = chkImg, IsCheckbox = true, GetCheckedFn = getCheckedFn }
     Core.RegisterWBPButtonClick(btn, function()
-        ExecuteInGameThreadWithDelay(10, function()
+        -- Replicate native checkbox on-click brief T_UI_Checkbox2_Hovered press flash before showing the toggled state
+        ExecuteInGameThread(function()
+            local _, pressTex = GetCheckboxTextures()
+            if Core.IsValidObj(chkImg) and Core.IsValidObj(pressTex) and chkImg.SetBrushFromTexture then
+                pcall(function()
+                    chkImg:SetBrushFromTexture(pressTex, false)
+                    chkImg:SetColorAndOpacity(HOVER_ORANGE)
+                end)
+            end
+        end)
+        ExecuteInGameThreadWithDelay(85, function()
             if type(onToggle) == "function" then pcall(onToggle) end
             syncVisual()
         end)
@@ -1217,13 +1227,74 @@ local function ApplyStylingToBuiltinHudMarker(marker)
         end)
     end
 
-    -- 2. Immediately append marker name on the SAME line if currently off-screen (vertical multiline gets clipped by WBP_HUDMarker)
+    -- 2. Dedicated sibling NameText widget below DistanceText so SetDistance can NEVER overwrite it!
     pcall(function()
-        if marker.OnScreen == false and Core.IsValidObj(marker.DistanceText) then
-            local dt = marker.DistanceText
-            local curTxt = ExtractTextFromWBPText(dt)
-            if curTxt ~= "" and not curTxt:find(mName, 1, true) then
-                SetWidgetTextSafe(dt, curTxt .. " - " .. mName)
+        if not Core.IsValidObj(marker.DistanceText) then return end
+        local dt = marker.DistanceText
+        local nameW = cached.NameWidget
+        if not Core.IsValidObj(nameW) then
+            local pc = Core.GetLocalPlayerController()
+            local parent = dt.GetParent and dt:GetParent() or nil
+            if Core.IsValidObj(pc) and Core.IsValidObj(parent) then
+                local pCls = SafeStr(parent:GetClass():GetFName())
+                local w = Core.CreateUserWidget(PATHS.WBPTextClass, marker, pc)
+                if Core.IsValidObj(w) then
+                    w:SetVisibility(3) -- HitTestInvisible
+                    if w.SetSize then w:SetSize(11) end
+                    if pCls == "VerticalBox" and parent.AddChildToVerticalBox then
+                        local s = parent:AddChildToVerticalBox(w)
+                        if Core.IsValidObj(s) then pcall(function() s:SetHorizontalAlignment(2) end) end
+                    elseif pCls == "CanvasPanel" and parent.AddChildToCanvas then
+                        local s = parent:AddChildToCanvas(w)
+                        if Core.IsValidObj(s) and Core.IsValidObj(dt.Slot) then
+                            pcall(function()
+                                if dt.Slot.GetAnchors then s:SetAnchors(dt.Slot:GetAnchors()) end
+                                if dt.Slot.GetAlignment then s:SetAlignment(dt.Slot:GetAlignment()) end
+                                s:SetAutoSize(true)
+                            end)
+                        end
+                    elseif pCls == "Overlay" and parent.AddChildToOverlay then
+                        local s = parent:AddChildToOverlay(w)
+                        if Core.IsValidObj(s) then
+                            pcall(function()
+                                s:SetHorizontalAlignment(2)
+                                s:SetVerticalAlignment(2)
+                                s:SetPadding({ Left = 0.0, Top = 28.0, Right = 0.0, Bottom = 0.0 })
+                            end)
+                        end
+                    elseif parent.AddChild then
+                        parent:AddChild(w)
+                    end
+                    cached.NameWidget = w
+                    cached.NameParentCls = pCls
+                    nameW = w
+                    Core.Log("[BetterMapMarkers] Attached NameWidget to DistanceText parent=" .. pCls .. " for '" .. tostring(mName) .. "'")
+                end
+            end
+        end
+
+        if Core.IsValidObj(nameW) then
+            if cached.LastNameText ~= mName then
+                cached.LastNameText = mName
+                SetWidgetTextSafe(nameW, mName)
+            end
+            if marker.OnScreen == false then
+                nameW:SetVisibility(3) -- HitTestInvisible
+                -- Keep NameWidget aligned directly below DistanceText (sync both CanvasPanel slot position and RenderTransform)
+                if cached.NameParentCls == "CanvasPanel" and Core.IsValidObj(dt.Slot) and Core.IsValidObj(nameW.Slot) then
+                    local okPos, pos = pcall(function() return dt.Slot:GetPosition() end)
+                    if okPos and pos and type(pos.X) == "number" and type(pos.Y) == "number" then
+                        nameW.Slot:SetPosition({ X = pos.X, Y = pos.Y + 18.0 })
+                    end
+                end
+                if dt.RenderTransform and dt.RenderTransform.Translation and nameW.SetRenderTranslation then
+                    local tr = dt.RenderTransform.Translation
+                    if type(tr.X) == "number" and type(tr.Y) == "number" then
+                        nameW:SetRenderTranslation({ X = tr.X, Y = tr.Y + 18.0 })
+                    end
+                end
+            else
+                nameW:SetVisibility(1) -- Collapsed when on-screen (on-screen overlay already displays the name!)
             end
         end
     end)
@@ -1291,17 +1362,17 @@ local function SpawnTransientPinActor(pc, x, y, z)
         Scale3D     = { X = 1.0, Y = 1.0, Z = 1.0 },
     }
     local spawned = nil
-    -- UE5.4+ BeginDeferredActorSpawnFromClass takes 6 args (TransformScaleMethod = 0); fallback to 5 args if older signature
+    -- UE5.4+ BeginDeferredActorSpawnFromClass takes 6 args AND FinishSpawningActor takes 3 args (TransformScaleMethod = 0)!
     local ok6, err6 = pcall(function()
         local a = gs:BeginDeferredActorSpawnFromClass(pc, cls, xf, 1, nil, 0)
         if Core.IsValidObj(a) then
-            gs:FinishSpawningActor(a, xf)
+            gs:FinishSpawningActor(a, xf, 0)
             spawned = a
         end
     end)
     if not Core.IsValidObj(spawned) then
         local ok5, err5 = pcall(function()
-            local a = gs:BeginDeferredActorSpawnFromClass(pc, cls, xf, 1, nil)
+            local a = gs:BeginDeferredActorSpawnFromClass(pc, cls, xf, 1, nil, 0)
             if Core.IsValidObj(a) then
                 gs:FinishSpawningActor(a, xf)
                 spawned = a
@@ -1648,12 +1719,15 @@ local function NavigateWorldMapToLocation(wx, wy, wz)
                 Core.Log(string.format("[BetterMapMarkers] MapNav: scale=%.6f world=(%.0f,%.0f,%.0f) -> map=(%.1f,%.1f,%.1f)",
                     scale, tonumber(wx) or 0, tonumber(wy) or 0, tonumber(wz) or 0, mapX, mapY, mapZ))
 
-                -- BP_MapPawn:FocusObject literally calls K2_SetActorLocation in scaled map space + updates TargetCameraLocation!
-                pcall(function() mp.TargetCameraLocation = mapPos end)
+                -- Mutate TargetCameraLocation's FVector fields IN-PLACE and enable UseCameraInterp so BP_MapPawn:ReceiveTick
+                -- smoothly glides to the waypoint (and subsequent pan/zoom starts from this new TargetCameraLocation!).
                 pcall(function()
-                    if mp.K2_SetActorLocation then
-                        mp:K2_SetActorLocation(mapPos, false, {}, false)
+                    if mp.TargetCameraLocation ~= nil then
+                        mp.TargetCameraLocation.X = mapX
+                        mp.TargetCameraLocation.Y = mapY
+                        mp.TargetCameraLocation.Z = mapZ
                     end
+                    mp.UseCameraInterp = true
                 end)
                 return
             end
@@ -2152,7 +2226,7 @@ function Feature.RegisterHooks()
         end
     )
 
-    -- 3d. Dynamically hook WBP_Button_C hover/unhover events (both are named OnButtonHoverEvent, so check IsHovered()!)
+    -- 3d. Dynamically hook WBP_Button_C hover/unhover events; check IsHovered() 15ms AFTER Slate updates hover state!
     pcall(function()
         local btnCls = StaticFindObject(PATHS.WBPButtonClass)
         if Core.IsValidObj(btnCls) and btnCls.ForEachFunction then
@@ -2168,12 +2242,15 @@ function Feature.RegisterHooks()
                             if not Core.IsValidObj(w) then return end
                             local addr = w:GetAddress()
                             if not HoverBorderByButton[addr] then return end
-                            local isHov = false
-                            pcall(function()
-                                if w.IsHovered and w:IsHovered() then isHov = true
-                                elseif Core.IsValidObj(w.Button) and w.Button.IsHovered and w.Button:IsHovered() then isHov = true end
+                            ExecuteInGameThreadWithDelay(15, function()
+                                if not Core.IsValidObj(w) or not HoverBorderByButton[addr] then return end
+                                local isHov = false
+                                pcall(function()
+                                    if w.IsHovered and w:IsHovered() then isHov = true
+                                    elseif Core.IsValidObj(w.Button) and w.Button.IsHovered and w.Button:IsHovered() then isHov = true end
+                                end)
+                                ApplyBorderHoverState(addr, isHov)
                             end)
-                            ApplyBorderHoverState(addr, isHov)
                         end
                     )
                 end
@@ -2193,28 +2270,11 @@ function Feature.RegisterHooks()
         end
     )
 
-    -- 4. Native WBP_Text_C:SetText pre-hook for O(1) HUD marker name injection directly into DistanceText!
-    Core.TryRegisterHook(
-        "BMM_WBPText_SetText",
-        "/Game/Blueprints/Widgets/Basic/WBP_Text.WBP_Text_C:SetText",
-        function(Context, TextParam)
-            local w = Context:get()
-            if not Core.IsValidObj(w) then return end
-            local mName = TrackedDistanceTexts[w:GetAddress()]
-            if not mName then return end
-            pcall(function()
-                local curTxt = SafeStr(TextParam:get())
-                if curTxt ~= "" and not curTxt:find(mName, 1, true) then
-                    TextParam:set(Core.MakeText(curTxt .. " - " .. mName))
-                end
-            end)
-        end
-    )
-
-    -- 4b. Native WBP_HUDMarker_C hooks for arrow colour + registering DistanceText address
+    -- 4. Native WBP_HUDMarker_C hooks for arrow colour + syncing sibling NameWidget position beneath DistanceText
     for _, spec in ipairs({
-        { "BMM_HUDMarker_SetOnScreen", "/Game/Blueprints/Widgets/HUDs/WBP_HUDMarker.WBP_HUDMarker_C:SetOnScreen" },
-        { "BMM_HUDMarker_Construct",   "/Game/Blueprints/Widgets/HUDs/WBP_HUDMarker.WBP_HUDMarker_C:Construct" },
+        { "BMM_HUDMarker_SetOffscreenRot", "/Game/Blueprints/Widgets/HUDs/WBP_HUDMarker.WBP_HUDMarker_C:SetOffscreenRotation" },
+        { "BMM_HUDMarker_SetOnScreen",     "/Game/Blueprints/Widgets/HUDs/WBP_HUDMarker.WBP_HUDMarker_C:SetOnScreen" },
+        { "BMM_HUDMarker_Construct",       "/Game/Blueprints/Widgets/HUDs/WBP_HUDMarker.WBP_HUDMarker_C:Construct" },
     }) do
         Core.TryRegisterHook(spec[1], spec[2], function(Context)
             local marker = Context:get()
