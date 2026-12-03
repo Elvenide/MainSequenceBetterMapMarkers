@@ -34,6 +34,7 @@ local PATHS = {
     MapPawnClass          = "/Game/Blueprints/Player/Map/BP_MapPawn.BP_MapPawn_C",
     PaletteIconTex        = "/Game/Materials/Icons/UI/T_UI_ColourPallete.T_UI_ColourPallete",
     EditIconTex           = "/Game/Materials/UI_Textures/T_UI_Edit.T_UI_Edit",
+    DeleteIconTex         = "/Game/Materials/Icons/UI/T_UI_Delete.T_UI_Delete",
     CheckboxEmptyTex      = "/Game/Materials/UI_Textures/T_UI_Checkbox2_Empty.T_UI_Checkbox2_Empty",
     CheckboxHoveredTex    = "/Game/Materials/UI_Textures/T_UI_Checkbox2_Hovered.T_UI_Checkbox2_Hovered",
     CheckboxSelectedTex   = "/Game/Materials/UI_Textures/T_UI_Checkbox2_Selected.T_UI_Checkbox2_Selected",
@@ -47,6 +48,7 @@ local PATHS = {
     SizeBoxClass          = "/Script/UMG.SizeBox",
     OverlayClass          = "/Script/UMG.Overlay",
     ImageClass            = "/Script/UMG.Image",
+    SpacerClass           = "/Script/UMG.Spacer",
 }
 
 local DEFAULT_COLOR = { R = 0.42, G = 0.80, B = 1.00 }
@@ -404,6 +406,7 @@ end
 
 local CachedPaletteIconTex = nil
 local CachedEditIconTex = nil
+local CachedDeleteIconTex = nil
 local CachedCheckboxEmptyTex = nil
 local CachedCheckboxHoveredTex = nil
 local CachedCheckboxSelectedTex = nil
@@ -428,6 +431,11 @@ end
 local function GetEditIconTexture()
     CachedEditIconTex = LoadTextureCached(PATHS.EditIconTex, CachedEditIconTex)
     return CachedEditIconTex
+end
+
+local function GetDeleteIconTexture()
+    CachedDeleteIconTex = LoadTextureCached(PATHS.DeleteIconTex, CachedDeleteIconTex)
+    return CachedDeleteIconTex
 end
 
 local function GetCheckboxTextures()
@@ -732,9 +740,28 @@ end
 local ActiveWpWin = nil
 local ActiveWpButtons = {}
 local ActiveWpPalWidget = nil
+local WpDialogHadCursor = false
+
+local function IsWorldMapOpen()
+    local open = false
+    pcall(function()
+        local okP, poiList = pcall(FindAllOf, "WBP_MapPOIList_C")
+        if okP and poiList then
+            for _, poi in ipairs(poiList) do
+                if Core.IsValidObj(poi) and Core.IsValidObj(poi.MapPawn) then
+                    open = true
+                    return
+                end
+            end
+        end
+    end)
+    return open
+end
 
 local function CloseWaypointDialog()
     local wasOpen = Core.IsValidObj(ActiveWpWin)
+    local keepCursor = WpDialogHadCursor or IsWorldMapOpen()
+    WpDialogHadCursor = false
     for _, b in ipairs(ActiveWpButtons) do
         Core.UnregisterWBPButtonClick(b)
     end
@@ -751,7 +778,8 @@ local function CloseWaypointDialog()
     end
     ActiveWpWin = nil
     if wasOpen then
-        SetCursorMode(Core.GetLocalPlayerController(), nil, false)
+        -- Preserve mouse cursor when closing Edit Waypoint from inside the World Map!
+        SetCursorMode(Core.GetLocalPlayerController(), nil, keepCursor)
     end
 end
 
@@ -765,7 +793,10 @@ local function OpenWaypointDialog(existingWp)
     local pc = Core.GetLocalPlayerController()
     if not Core.IsValidObj(pc) then return end
 
-    -- (3) Place new waypoints at the camera's exact position (not the player's feet!)
+    -- Record whether cursor was already visible (e.g. World Map open) BEFORE we enable cursor for this modal
+    WpDialogHadCursor = (pc.bShowMouseCursor == true) or IsWorldMapOpen()
+
+    -- Place new waypoints at the camera's exact position (not the player's feet!)
     local wx, wy, wz = 0.0, 0.0, 0.0
     if existingWp then
         wx, wy, wz = existingWp.x, existingWp.y, existingWp.z
@@ -813,11 +844,41 @@ local function OpenWaypointDialog(existingWp)
     end
     AttachToWindowBase(win, rootV)
 
-    -- 1. Waypoint Name
-    local nameLbl = Core.CreateUserWidget(PATHS.WBPTextClass, win, pc)
-    if Core.IsValidObj(nameLbl) then
-        pcall(function() nameLbl:SetSize(13); nameLbl:SetText(Core.MakeText("Waypoint Name")) end)
-        rootV:AddChildToVerticalBox(nameLbl)
+    -- 1. Top row: "Waypoint Name" label on left + square-bordered Trash Delete icon button on top-right (Edit mode)
+    local topRow = Core.CreateRawWidget(PATHS.HorizontalBoxClass, outer)
+    if Core.IsValidObj(topRow) then
+        local nameLbl = Core.CreateUserWidget(PATHS.WBPTextClass, win, pc)
+        if Core.IsValidObj(nameLbl) then
+            pcall(function() nameLbl:SetSize(13); nameLbl:SetText(Core.MakeText("Waypoint Name")) end)
+            local lSlot = topRow:AddChildToHorizontalBox(nameLbl)
+            if Core.IsValidObj(lSlot) then
+                pcall(function()
+                    lSlot:SetSize({ SizeRule = 1, Value = 1.0 }) -- Fill
+                    lSlot:SetVerticalAlignment(2) -- Center
+                end)
+            end
+        end
+        if existingWp then
+            local delTex = GetDeleteIconTexture()
+            local delBox, delBtn = CreateNativeIconButton(win, pc, outer, delTex, BORDER_WHITE, 30.0, function()
+                for i = #State.waypoints, 1, -1 do
+                    if State.waypoints[i].id == existingWp.id then
+                        table.remove(State.waypoints, i)
+                        break
+                    end
+                end
+                SaveStateToDisk()
+                CloseWaypointDialog()
+                if EnsureHudOverlay then pcall(EnsureHudOverlay) end
+                if RefreshAllMapMarkersPanels then pcall(RefreshAllMapMarkersPanels) end
+            end)
+            if Core.IsValidObj(delBox) then
+                ActiveWpButtons[#ActiveWpButtons + 1] = delBtn
+                local dSlot = topRow:AddChildToHorizontalBox(delBox)
+                if Core.IsValidObj(dSlot) then pcall(function() dSlot:SetVerticalAlignment(2) end) end
+            end
+        end
+        rootV:AddChildToVerticalBox(topRow)
     end
 
     local nameInput = Core.CreateUserWidget(PATHS.WBPTextInputClass, win, pc)
@@ -835,7 +896,7 @@ local function OpenWaypointDialog(existingWp)
         end
     end
 
-    -- 2. Selected colour preview + native WBP_ColourPalettes_C
+    -- 2. Selected colour preview + colour swatches
     local colRow = Core.CreateRawWidget(PATHS.HorizontalBoxClass, outer)
     local previewFill = nil
     if Core.IsValidObj(colRow) then
@@ -867,7 +928,7 @@ local function OpenWaypointDialog(existingWp)
         end
     end
 
-    -- 3. Coordinates & Action Buttons (Save, Delete, Cancel)
+    -- 3. Coordinates
     local locLbl = Core.CreateUserWidget(PATHS.WBPTextClass, win, pc)
     if Core.IsValidObj(locLbl) then
         pcall(function()
@@ -878,9 +939,34 @@ local function OpenWaypointDialog(existingWp)
         if Core.IsValidObj(lSlot) then pcall(function() lSlot:SetPadding({ Left = 0.0, Top = 0.0, Right = 0.0, Bottom = 8.0 }) end) end
     end
 
+    -- Push bottom action row to the bottom of the dialog window
+    local vSpacer = Core.CreateRawWidget(PATHS.SpacerClass, outer)
+    if Core.IsValidObj(vSpacer) then
+        local vs = rootV:AddChildToVerticalBox(vSpacer)
+        if Core.IsValidObj(vs) then pcall(function() vs:SetSize({ SizeRule = 1, Value = 1.0 }) end) end
+    end
+
+    -- 4. Native chamfered WBP_Button_C action row: Cancel (bottom-left) and Save (bottom-right)
     local btnRow = Core.CreateRawWidget(PATHS.HorizontalBoxClass, outer)
     if Core.IsValidObj(btnRow) then
-        local saveBox, saveBtn = CreateOverlayButton(win, pc, outer, "Save", UI_COLORS.SaveGreen, 96.0, 30.0, function()
+        -- Bottom-left: pure native WBP_Button_C (bgColor = nil so native chamfered button texture renders!)
+        local cancelBox, cancelBtn = CreateOverlayButton(win, pc, outer, "Cancel", nil, 104.0, 34.0, function()
+            CloseWaypointDialog()
+        end)
+        if Core.IsValidObj(cancelBox) then
+            ActiveWpButtons[#ActiveWpButtons + 1] = cancelBtn
+            btnRow:AddChildToHorizontalBox(cancelBox)
+        end
+
+        -- Horizontal fill spacer pushing Cancel to bottom-left and Save to bottom-right
+        local hSpacer = Core.CreateRawWidget(PATHS.SpacerClass, outer)
+        if Core.IsValidObj(hSpacer) then
+            local hs = btnRow:AddChildToHorizontalBox(hSpacer)
+            if Core.IsValidObj(hs) then pcall(function() hs:SetSize({ SizeRule = 1, Value = 1.0 }) end) end
+        end
+
+        -- Bottom-right: pure native WBP_Button_C
+        local saveBox, saveBtn = CreateOverlayButton(win, pc, outer, "Save", nil, 104.0, 34.0, function()
             local wpName = ""
             pcall(function()
                 if Core.IsValidObj(nameInput) and Core.IsValidObj(nameInput.EditableTextBox_80) then
@@ -913,35 +999,7 @@ local function OpenWaypointDialog(existingWp)
         end)
         if Core.IsValidObj(saveBox) then
             ActiveWpButtons[#ActiveWpButtons + 1] = saveBtn
-            local sSlot = btnRow:AddChildToHorizontalBox(saveBox)
-            if Core.IsValidObj(sSlot) then pcall(function() sSlot:SetPadding({ Left = 0.0, Top = 0.0, Right = 8.0, Bottom = 0.0 }) end) end
-        end
-
-        if existingWp then
-            local delBox, delBtn = CreateOverlayButton(win, pc, outer, "Delete", UI_COLORS.DangerRed, 96.0, 30.0, function()
-                for i = #State.waypoints, 1, -1 do
-                    if State.waypoints[i].id == existingWp.id then
-                        table.remove(State.waypoints, i)
-                        break
-                    end
-                end
-                SaveStateToDisk()
-                CloseWaypointDialog()
-                if RefreshAllMapMarkersPanels then pcall(RefreshAllMapMarkersPanels) end
-            end)
-            if Core.IsValidObj(delBox) then
-                ActiveWpButtons[#ActiveWpButtons + 1] = delBtn
-                local dSlot = btnRow:AddChildToHorizontalBox(delBox)
-                if Core.IsValidObj(dSlot) then pcall(function() dSlot:SetPadding({ Left = 0.0, Top = 0.0, Right = 8.0, Bottom = 0.0 }) end) end
-            end
-        end
-
-        local cancelBox, cancelBtn = CreateOverlayButton(win, pc, outer, "Cancel", UI_COLORS.CancelGray, 96.0, 30.0, function()
-            CloseWaypointDialog()
-        end)
-        if Core.IsValidObj(cancelBox) then
-            ActiveWpButtons[#ActiveWpButtons + 1] = cancelBtn
-            btnRow:AddChildToHorizontalBox(cancelBox)
+            btnRow:AddChildToHorizontalBox(saveBox)
         end
 
         rootV:AddChildToVerticalBox(btnRow)
@@ -2237,26 +2295,48 @@ local function EnhanceMapMarkersPanel(panel)
     local container = panel.Container
     if not Core.IsValidObj(container) then return end
 
-    -- 1. Enhance every built-in WBP_MapObjectEntry_C row (direct FindAllOf: only ~15-30 instances exist!)
+    -- 1. Enhance every built-in WBP_MapObjectEntry_C row AND collect active marker keys to prune orphaned temporary marker colors!
+    local activeKeys = {}
+    local nativeRowCount = 0
     local okEntries, entries = pcall(FindAllOf, "WBP_MapObjectEntry_C")
     if okEntries and entries then
         for _, node in ipairs(entries) do
             if Core.IsValidObj(node) then
-                local isPlayerRow = false
-                pcall(function()
-                    if Core.IsValidObj(node.WBP_CheckBox) then
-                        local vis = node.WBP_CheckBox:GetVisibility()
-                        if vis == 1 or vis == 2 then isPlayerRow = true end
+                local eAddr = node:GetAddress()
+                if not CustomWaypointEntries[eAddr] then
+                    local isPlayerRow = false
+                    pcall(function()
+                        if Core.IsValidObj(node.WBP_CheckBox) then
+                            local vis = node.WBP_CheckBox:GetVisibility()
+                            if vis == 1 or vis == 2 then isPlayerRow = true end
+                        end
+                        local so = node["Saveable Object"]
+                        if Core.IsValidObj(so) then
+                            local soCls = SafeStr(so:GetClass():GetFName()):lower()
+                            if soCls:find("player", 1, true) then isPlayerRow = true end
+                        end
+                    end)
+                    local tStr = ExtractTextFromWBPText(node.TitleText)
+                    if tStr ~= "" then
+                        nativeRowCount = nativeRowCount + 1
+                        activeKeys[isPlayerRow and ("player:" .. tStr) or tStr] = true
                     end
-                    local so = node["Saveable Object"]
-                    if Core.IsValidObj(so) then
-                        local soCls = SafeStr(so:GetClass():GetFName()):lower()
-                        if soCls:find("player", 1, true) then isPlayerRow = true end
-                    end
-                end)
-                pcall(EnhanceMapObjectEntry, node, pc, isPlayerRow)
+                    pcall(EnhanceMapObjectEntry, node, pc, isPlayerRow)
+                end
             end
         end
+    end
+
+    -- Prune orphaned temporary marker colors (e.g. deleted Abandoned Docks / temporary User pins) so JSON never grows indefinitely!
+    if nativeRowCount > 0 then
+        local pruned = false
+        for k in pairs(State.colors) do
+            if not activeKeys[k] and k:sub(1, 7) ~= "player:" then
+                State.colors[k] = nil
+                pruned = true
+            end
+        end
+        if pruned then SaveStateToDisk() end
     end
 
     -- 2. (d) Append / refresh Custom Waypoints section at the bottom of panel.Container
@@ -2501,7 +2581,17 @@ function Feature.RegisterHooks()
             local entry = Context:get()
             if not Core.IsValidObj(entry) then return end
             local wp = CustomWaypointEntries[entry:GetAddress()]
-            if not wp then return end
+            if not wp then
+                -- Native temporary marker deleted (e.g. Abandoned Dock under User): remove its saved color immediately!
+                local titleStr = ExtractTextFromWBPText(entry.TitleText)
+                if titleStr ~= "" and State.colors[titleStr] ~= nil then
+                    ExecuteInGameThreadWithDelay(10, function()
+                        State.colors[titleStr] = nil
+                        SaveStateToDisk()
+                    end)
+                end
+                return
+            end
             ExecuteInGameThreadWithDelay(10, function()
                 for i = #State.waypoints, 1, -1 do
                     if State.waypoints[i].id == wp.id then
