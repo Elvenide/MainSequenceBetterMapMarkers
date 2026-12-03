@@ -1352,9 +1352,11 @@ local function ApplyStylingToBuiltinHudMarker(marker, forceRestyle)
         return
     end
 
-    -- 1. Apply custom colour to arrow AND on-screen card ONCE (or when colour changes), skipping asteroid cards!
-    local isAst = IsAsteroidMarker(marker, mName)
-    local customCol = (not isAst) and ((cached and cached.CustomColor) or State.colors[mName]) or nil
+    -- 1. Skip asteroid markers completely (native ore-colored cards, no off-screen name label)
+    if IsAsteroidMarker(marker, mName) then return end
+
+    -- 1a. Apply custom colour to arrow AND on-screen card ONCE (or when colour changes)
+    local customCol = (cached and cached.CustomColor) or State.colors[mName] or nil
     if customCol then
         local colKey = string.format("%.3f,%.3f,%.3f", customCol.R or 0, customCol.G or 0, customCol.B or 0)
         if forceRestyle or cached.StyledColorKey ~= colKey then
@@ -1380,16 +1382,6 @@ local function ApplyStylingToBuiltinHudMarker(marker, forceRestyle)
     if cached and cached.IsCustom and cached.CardNameApplied ~= mName and Core.IsValidObj(marker.MarkerContentWidget) then
         cached.CardNameApplied = mName
         pcall(SetContentWidgetName, marker.MarkerContentWidget, mName)
-    end
-
-    -- 1c. If this is an asteroid marker and we couldn't resolve an ore/asteroid descriptor, don't show a wrong planet name!
-    if isAst then
-        local low = mName:lower()
-        local isOreName = low:find("asteroid", 1, true) or low:find("ore", 1, true) or low:find("ice", 1, true)
-            or low:find("silica", 1, true) or low:find("graphite", 1, true) or low:find("cobalt", 1, true)
-            or low:find("nickel", 1, true) or low:find("titanium", 1, true) or low:find("iridium", 1, true)
-            or low:find("lonsdaleite", 1, true) or low:find("strange", 1, true) or low:find("water", 1, true)
-        if not isOreName then return end
     end
 
     -- 2. Dedicated sibling NameText widget next to DistanceText so SetDistance can NEVER overwrite it!
@@ -1760,6 +1752,8 @@ local function AnyPlayerMarkerEnabled()
     return false
 end
 
+local LastPlayerSnapshotFallbackTime = 0.0
+
 local function UpdateTrackedPlayerActorPositions()
     local pc = Core.GetLocalPlayerController()
     if not Core.IsValidObj(pc) then return false end
@@ -1781,25 +1775,30 @@ local function UpdateTrackedPlayerActorPositions()
             end
         end
     end
-    -- Slow fallback ONLY if a tracked player's Actor wasn't cached/replicated (uses cached snapshot, never forceRefresh!)
+    -- For offline / out-of-relevancy players (no replicated Actor), re-query snapshot at most once every 15s
+    -- (StationData.GetAllPlayersInfo has a 2s TTL with 4x FindAllOf scans, which caused periodic 120->80 FPS dips!)
     if needSnapshot then
-        local players = StationData.GetAllPlayersInfo and StationData.GetAllPlayersInfo(pc, false) or {}
-        local byName = {}
-        for _, pl in ipairs(players) do
-            local pName = pl and (pl.Name or pl.name) or nil
-            local isLoc = pl and (pl.IsLocal == true or pl.isLocal == true) or false
-            if pName and not isLoc then byName[pName] = pl end
-        end
-        for _, entry in pairs(ActiveNativeMarkers) do
-            if entry and entry.IsPlayer and Core.IsValidObj(entry.Actor) and not Core.IsValidObj(entry.PlayerActor) then
-                local pl = byName[entry.PlayerName]
-                if pl then
-                    if Core.IsValidObj(pl.Actor) then entry.PlayerActor = pl.Actor end
-                    local px, py, pz = pl.X or pl.x, pl.Y or pl.y, pl.Z or pl.z
-                    if type(px) == "number" and type(py) == "number" and type(pz) == "number" then
-                        pcall(function()
-                            entry.Actor:K2_SetActorLocation({ X = px, Y = py, Z = pz }, false, {}, false)
-                        end)
+        local now = os.clock()
+        if (now - LastPlayerSnapshotFallbackTime) >= 15.0 then
+            LastPlayerSnapshotFallbackTime = now
+            local players = StationData.GetAllPlayersInfo and StationData.GetAllPlayersInfo(pc, false) or {}
+            local byName = {}
+            for _, pl in ipairs(players) do
+                local pName = pl and (pl.Name or pl.name) or nil
+                local isLoc = pl and (pl.IsLocal == true or pl.isLocal == true) or false
+                if pName and not isLoc then byName[pName] = pl end
+            end
+            for _, entry in pairs(ActiveNativeMarkers) do
+                if entry and entry.IsPlayer and Core.IsValidObj(entry.Actor) and not Core.IsValidObj(entry.PlayerActor) then
+                    local pl = byName[entry.PlayerName]
+                    if pl then
+                        if Core.IsValidObj(pl.Actor) then entry.PlayerActor = pl.Actor end
+                        local px, py, pz = pl.X or pl.x, pl.Y or pl.y, pl.Z or pl.z
+                        if type(px) == "number" and type(py) == "number" and type(pz) == "number" then
+                            pcall(function()
+                                entry.Actor:K2_SetActorLocation({ X = px, Y = py, Z = pz }, false, {}, false)
+                            end)
+                        end
                     end
                 end
             end
@@ -2225,6 +2224,8 @@ end
 
 local function EnhanceMapMarkersPanel(panel)
     if not Core.IsValidObj(panel) then return end
+    -- Ensure WBP_MapObjectEntry_C RowClick & Delete hooks are registered now that the World Map is loaded!
+    if Feature and Feature.RegisterHooks then pcall(Feature.RegisterHooks) end
     local pc = Core.GetLocalPlayerController()
     if not Core.IsValidObj(pc) then return end
     local container = panel.Container
