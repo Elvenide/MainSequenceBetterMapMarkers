@@ -446,20 +446,14 @@ local function ApplyBorderHoverState(btnAddr, hovered)
     if not info or not Core.IsValidObj(info.FrameImg) then return end
     pcall(function()
         if info.IsCheckbox then
-            local emptyTex, hovTex, selTex = GetCheckboxTextures()
+            local emptyTex, _, selTex = GetCheckboxTextures()
             local isChecked = info.GetCheckedFn and info.GetCheckedFn() or false
-            if isChecked then
-                if Core.IsValidObj(selTex) and info.FrameImg.SetBrushFromTexture then
-                    info.FrameImg:SetBrushFromTexture(selTex, false)
-                end
-                info.FrameImg:SetColorAndOpacity(hovered and HOVER_ORANGE or BORDER_WHITE)
-            else
-                local tex = (hovered and Core.IsValidObj(hovTex)) and hovTex or emptyTex
-                if Core.IsValidObj(tex) and info.FrameImg.SetBrushFromTexture then
-                    info.FrameImg:SetBrushFromTexture(tex, false)
-                end
-                info.FrameImg:SetColorAndOpacity(hovered and HOVER_ORANGE or BORDER_WHITE)
+            local tex = (isChecked and Core.IsValidObj(selTex)) and selTex or emptyTex
+            if Core.IsValidObj(tex) and info.FrameImg.SetBrushFromTexture then
+                info.FrameImg:SetBrushFromTexture(tex, false)
             end
+            -- Native checkboxes only tint the border orange on hover (never partial-fill!)
+            info.FrameImg:SetColorAndOpacity(hovered and HOVER_ORANGE or BORDER_WHITE)
         else
             info.FrameImg:SetColorAndOpacity(hovered and HOVER_ORANGE or BORDER_WHITE)
         end
@@ -467,7 +461,7 @@ local function ApplyBorderHoverState(btnAddr, hovered)
 end
 
 -- Creates a clickable button rendering one of Main Sequence's native UI icon textures (T_UI_ColourPallete / T_UI_Edit)
--- inside a crisp square white border matching the exact thickness of the native checkbox outline,
+-- inside a crisp square white border matching the exact size & thickness of the native checkbox outline,
 -- turning Main Sequence orange when hovered.
 local function CreateNativeIconButton(parentWin, pc, outer, iconTex, tintColor, sizePx, onClick)
     local box = Core.CreateRawWidget(PATHS.SizeBoxClass, outer)
@@ -478,7 +472,7 @@ local function CreateNativeIconButton(parentWin, pc, outer, iconTex, tintColor, 
     if not (Core.IsValidObj(box) and Core.IsValidObj(ov) and Core.IsValidObj(btn) and Core.IsValidObj(frameImg) and Core.IsValidObj(img)) then
         return nil, nil, nil
     end
-    local sz = sizePx or 26.0
+    local sz = sizePx or 32.0
     local emptyTex = GetCheckboxTextures()
     pcall(function()
         box:SetWidthOverride(sz)
@@ -517,7 +511,7 @@ local function CreateNativeIconButton(parentWin, pc, outer, iconTex, tintColor, 
         pcall(function()
             iSlot:SetHorizontalAlignment(0)
             iSlot:SetVerticalAlignment(0)
-            iSlot:SetPadding({ Left = 4.0, Top = 4.0, Right = 4.0, Bottom = 4.0 })
+            iSlot:SetPadding({ Left = 5.0, Top = 5.0, Right = 5.0, Bottom = 5.0 })
         end)
     end
     box:AddChild(ov)
@@ -541,8 +535,8 @@ local function CreateNativeCheckboxButton(parentWin, pc, outer, getCheckedFn, on
         return nil, nil, nil
     end
     pcall(function()
-        box:SetWidthOverride(26.0)
-        box:SetHeightOverride(26.0)
+        box:SetWidthOverride(32.0)
+        box:SetHeightOverride(32.0)
         if btn.SetRenderOpacity then btn:SetRenderOpacity(0.01) end
     end)
     local bSlot = ov:AddChildToOverlay(btn)
@@ -1223,13 +1217,13 @@ local function ApplyStylingToBuiltinHudMarker(marker)
         end)
     end
 
-    -- 2. Immediately append marker name if currently off-screen
+    -- 2. Immediately append marker name on the SAME line if currently off-screen (vertical multiline gets clipped by WBP_HUDMarker)
     pcall(function()
         if marker.OnScreen == false and Core.IsValidObj(marker.DistanceText) then
             local dt = marker.DistanceText
             local curTxt = ExtractTextFromWBPText(dt)
             if curTxt ~= "" and not curTxt:find(mName, 1, true) then
-                SetWidgetTextSafe(dt, curTxt .. "\n" .. mName)
+                SetWidgetTextSafe(dt, curTxt .. " - " .. mName)
             end
         end
     end)
@@ -1275,7 +1269,10 @@ end
 local function SpawnTransientPinActor(pc, x, y, z)
     if not Core.IsValidObj(pc) then return nil end
     local gs = Core.GetCDO(PATHS.GameplayStaticsCDO)
-    if not Core.IsValidObj(gs) then return nil end
+    if not Core.IsValidObj(gs) then
+        Core.Log("[BetterMapMarkers] SpawnTransientPinActor: GameplayStatics CDO not found")
+        return nil
+    end
     local cls = StaticFindObject(PATHS.PinnedHUDActorClass)
     if not Core.IsValidObj(cls) and LoadAsset then
         pcall(function() cls = LoadAsset(PATHS.PinnedHUDActorClass) end)
@@ -1283,7 +1280,10 @@ local function SpawnTransientPinActor(pc, x, y, z)
     if not Core.IsValidObj(cls) then
         cls = StaticFindObject(PATHS.ActorClass)
     end
-    if not Core.IsValidObj(cls) then return nil end
+    if not Core.IsValidObj(cls) then
+        Core.Log("[BetterMapMarkers] SpawnTransientPinActor: BP_PinnedHUDActor_C class not found")
+        return nil
+    end
 
     local xf = {
         Rotation    = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
@@ -1291,13 +1291,27 @@ local function SpawnTransientPinActor(pc, x, y, z)
         Scale3D     = { X = 1.0, Y = 1.0, Z = 1.0 },
     }
     local spawned = nil
-    pcall(function()
-        local a = gs:BeginDeferredActorSpawnFromClass(pc, cls, xf, 1, nil)
+    -- UE5.4+ BeginDeferredActorSpawnFromClass takes 6 args (TransformScaleMethod = 0); fallback to 5 args if older signature
+    local ok6, err6 = pcall(function()
+        local a = gs:BeginDeferredActorSpawnFromClass(pc, cls, xf, 1, nil, 0)
         if Core.IsValidObj(a) then
             gs:FinishSpawningActor(a, xf)
             spawned = a
         end
     end)
+    if not Core.IsValidObj(spawned) then
+        local ok5, err5 = pcall(function()
+            local a = gs:BeginDeferredActorSpawnFromClass(pc, cls, xf, 1, nil)
+            if Core.IsValidObj(a) then
+                gs:FinishSpawningActor(a, xf)
+                spawned = a
+            end
+        end)
+        if not Core.IsValidObj(spawned) then
+            Core.Log(string.format("[BetterMapMarkers] SpawnTransientPinActor failed: ok6=%s(%s) ok5=%s(%s)",
+                tostring(ok6), tostring(err6), tostring(ok5), tostring(err5)))
+        end
+    end
     return spawned
 end
 
@@ -1613,98 +1627,34 @@ local CustomWaypointEntries = {} -- entryAddr -> wp table
 
 local function NavigateWorldMapToLocation(wx, wy, wz)
     pcall(function()
-        local pc = Core.GetLocalPlayerController()
-        if not Core.IsValidObj(pc) then return end
         local okP, poiList = pcall(FindAllOf, "WBP_MapPOIList_C")
         if not (okP and poiList) then return end
         for _, poi in ipairs(poiList) do
             if Core.IsValidObj(poi) and Core.IsValidObj(poi.MapPawn) then
                 local mp = poi.MapPawn
-                local mapX, mapY, mapZ = tonumber(wx) or 0.0, tonumber(wy) or 0.0, tonumber(wz) or 0.0
-
-                -- Calibrate world -> map space using BP_MapPlayerActor_C and MapView:GetCurrentScale()!
-                local pWorld, pMap, scale = nil, nil, nil
+                local scale = 0.01 -- Default Sector scale (verified from MapView:GetCurrentScale() = 0.01)
                 pcall(function()
-                    if Core.IsValidObj(pc.Pawn) and pc.Pawn.K2_GetActorLocation then
-                        pWorld = pc.Pawn:K2_GetActorLocation()
-                    end
-                    local okMP, mapPlayer = pcall(FindFirstOf, "BP_MapPlayerActor_C")
-                    if okMP and Core.IsValidObj(mapPlayer) and mapPlayer.K2_GetActorLocation then
-                        pMap = mapPlayer:K2_GetActorLocation()
-                    end
                     if Core.IsValidObj(mp.MapView) and mp.MapView.GetCurrentScale then
                         local s = tonumber(mp.MapView:GetCurrentScale())
                         if s and s > 0 then scale = s end
                     end
                 end)
 
-                -- If MapView:GetCurrentScale() wasn't directly available, calibrate scale from any BP_MapStationActor_C
-                if (not scale) and pWorld and pMap then
-                    pcall(function()
-                        local stations = StationData.GetAllStations and StationData.GetAllStations() or {}
-                        local okSA, mapStations = pcall(FindAllOf, "BP_MapStationActor_C")
-                        if okSA and mapStations and #stations > 0 then
-                            for _, ms in ipairs(mapStations) do
-                                if Core.IsValidObj(ms) and ms.K2_GetActorLocation then
-                                    local ml = ms:K2_GetActorLocation()
-                                    local md = math.sqrt((ml.X - pMap.X)^2 + (ml.Y - pMap.Y)^2 + (ml.Z - pMap.Z)^2)
-                                    if md > 1.0 then
-                                        for _, st in ipairs(stations) do
-                                            if st and type(st.x) == "number" then
-                                                local wd = math.sqrt((st.x - pWorld.X)^2 + (st.y - pWorld.Y)^2 + (st.z - pWorld.Z)^2)
-                                                if wd > 100.0 then
-                                                    scale = md / wd
-                                                    break
-                                                end
-                                            end
-                                        end
-                                        if scale then break end
-                                    end
-                                end
-                            end
-                        end
-                    end)
-                end
+                local mapX = (tonumber(wx) or 0.0) * scale
+                local mapY = (tonumber(wy) or 0.0) * scale
+                local mapZ = (tonumber(wz) or 0.0) * scale
+                local mapPos = { X = mapX, Y = mapY, Z = mapZ }
 
-                if pWorld and pMap and scale and scale > 0 then
-                    -- MapView:GetCurrentScale() may be map-units-per-world-unit (<1) or world-units-per-map-unit (>1);
-                    -- Main Sequence Sector scale is typically small (<1) when converting world cm -> map cm.
-                    local factor = (scale > 1.0) and (1.0 / scale) or scale
-                    mapX = pMap.X + (mapX - pWorld.X) * factor
-                    mapY = pMap.Y + (mapY - pWorld.Y) * factor
-                    mapZ = pMap.Z + (mapZ - pWorld.Z) * factor
-                    Core.Log(string.format("[BetterMapMarkers] MapNav: scale=%.6f factor=%.6f target=(%.1f,%.1f,%.1f)",
-                        scale, factor, mapX, mapY, mapZ))
-                else
-                    Core.Log(string.format("[BetterMapMarkers] MapNav: fallback coords pWorld=%s pMap=%s scale=%s",
-                        tostring(pWorld ~= nil), tostring(pMap ~= nil), tostring(scale)))
-                end
+                Core.Log(string.format("[BetterMapMarkers] MapNav: scale=%.6f world=(%.0f,%.0f,%.0f) -> map=(%.1f,%.1f,%.1f)",
+                    scale, tonumber(wx) or 0, tonumber(wy) or 0, tonumber(wz) or 0, mapX, mapY, mapZ))
 
-                -- Call BP_MapPawn's exact native FocusObject(Actor) using a short-lived transient Actor at map space!
-                local gs = Core.GetCDO(PATHS.GameplayStaticsCDO)
-                local actCls = StaticFindObject(PATHS.ActorClass)
-                if Core.IsValidObj(gs) and Core.IsValidObj(actCls) and mp.FocusObject then
-                    local xf = {
-                        Rotation    = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
-                        Translation = { X = mapX, Y = mapY, Z = mapZ },
-                        Scale3D     = { X = 1.0, Y = 1.0, Z = 1.0 },
-                    }
-                    local tmp = gs:BeginDeferredActorSpawnFromClass(pc, actCls, xf, 1, nil)
-                    if Core.IsValidObj(tmp) then
-                        gs:FinishSpawningActor(tmp, xf)
-                        pcall(mp.FocusObject, mp, tmp)
-                        ExecuteInGameThreadWithDelay(100, function()
-                            if Core.IsValidObj(tmp) and tmp.K2_DestroyActor then
-                                pcall(tmp.K2_DestroyActor, tmp)
-                            end
-                        end)
+                -- BP_MapPawn:FocusObject literally calls K2_SetActorLocation in scaled map space + updates TargetCameraLocation!
+                pcall(function() mp.TargetCameraLocation = mapPos end)
+                pcall(function()
+                    if mp.K2_SetActorLocation then
+                        mp:K2_SetActorLocation(mapPos, false, {}, false)
                     end
-                else
-                    -- Fallback: set TargetCameraLocation directly so BP_MapPawn lerps smoothly
-                    pcall(function()
-                        mp.TargetCameraLocation = { X = mapX, Y = mapY, Z = mapZ }
-                    end)
-                end
+                end)
                 return
             end
         end
@@ -1863,7 +1813,7 @@ local function EnhanceMapObjectEntry(entry, pc, isPlayerRow)
         end)
     end
     if Core.IsValidObj(palTex) then
-        swBox, swBtn, swImg = CreateNativeIconButton(entry, pc, outer, palTex, curCol, 26.0, onPickClick)
+        swBox, swBtn, swImg = CreateNativeIconButton(entry, pc, outer, palTex, curCol, 32.0, onPickClick)
     end
     if not Core.IsValidObj(swBox) then
         local swFill
@@ -2026,7 +1976,7 @@ local function EnhanceMapMarkersPanel(panel)
                     local editBox, editBtn = nil, nil
                     local onEditClick = function() OpenWaypointDialog(wp) end
                     if Core.IsValidObj(editTex) then
-                        editBox, editBtn = CreateNativeIconButton(entry, pc, eOuter, editTex, wp.color or DEFAULT_WP_COLOR, 26.0, onEditClick)
+                        editBox, editBtn = CreateNativeIconButton(entry, pc, eOuter, editTex, wp.color or DEFAULT_WP_COLOR, 32.0, onEditClick)
                     end
                     if not Core.IsValidObj(editBox) then
                         editBox, editBtn = CreateOverlayButton(entry, pc, eOuter, "E", MakeLinearColor(wp.color or DEFAULT_WP_COLOR, 0.90), 24.0, 24.0, onEditClick)
@@ -2202,41 +2152,46 @@ function Feature.RegisterHooks()
         end
     )
 
-    -- 3d. Dynamically hook WBP_Button_C hover/unhover events so bordered Palette & Edit buttons turn Main Sequence orange on hover!
+    -- 3d. Dynamically hook WBP_Button_C hover/unhover events (both are named OnButtonHoverEvent, so check IsHovered()!)
     pcall(function()
         local btnCls = StaticFindObject(PATHS.WBPButtonClass)
         if Core.IsValidObj(btnCls) and btnCls.ForEachFunction then
             btnCls:ForEachFunction(function(fn)
                 local fnName = SafeStr(fn:GetFName())
                 local low = fnName:lower()
-                if not low:find("ubergraph", 1, true) then
-                    if low:find("unhover", 1, true) then
-                        Core.TryRegisterHook(
-                            "BMM_WBPBtn_Unhover_" .. fnName,
-                            PATHS.WBPButtonClass .. ":" .. fnName,
-                            function(Context)
-                                local w = Context:get()
-                                if Core.IsValidObj(w) and HoverBorderByButton[w:GetAddress()] then
-                                    ApplyBorderHoverState(w:GetAddress(), false)
-                                end
-                            end
-                        )
-                    elseif low:find("hover", 1, true) then
-                        Core.TryRegisterHook(
-                            "BMM_WBPBtn_Hover_" .. fnName,
-                            PATHS.WBPButtonClass .. ":" .. fnName,
-                            function(Context)
-                                local w = Context:get()
-                                if Core.IsValidObj(w) and HoverBorderByButton[w:GetAddress()] then
-                                    ApplyBorderHoverState(w:GetAddress(), true)
-                                end
-                            end
-                        )
-                    end
+                if not low:find("ubergraph", 1, true) and low:find("hover", 1, true) then
+                    Core.TryRegisterHook(
+                        "BMM_WBPBtn_Hover_" .. fnName,
+                        PATHS.WBPButtonClass .. ":" .. fnName,
+                        function(Context)
+                            local w = Context:get()
+                            if not Core.IsValidObj(w) then return end
+                            local addr = w:GetAddress()
+                            if not HoverBorderByButton[addr] then return end
+                            local isHov = false
+                            pcall(function()
+                                if w.IsHovered and w:IsHovered() then isHov = true
+                                elseif Core.IsValidObj(w.Button) and w.Button.IsHovered and w.Button:IsHovered() then isHov = true end
+                            end)
+                            ApplyBorderHoverState(addr, isHov)
+                        end
+                    )
                 end
             end)
         end
     end)
+
+    -- 3e. Sync native HUD markers immediately after closing the World Map (in case HUDMarkerManager was hidden while Map was open)
+    Core.TryRegisterHook(
+        "BMM_MapPawn_CloseMap",
+        "/Game/Blueprints/Player/Map/BP_MapPawn.BP_MapPawn_C:CloseMap",
+        function()
+            ExecuteInGameThreadWithDelay(150, function()
+                pcall(EnsureHudOverlay)
+                pcall(RefreshAllBuiltinHudMarkers)
+            end)
+        end
+    )
 
     -- 4. Native WBP_Text_C:SetText pre-hook for O(1) HUD marker name injection directly into DistanceText!
     Core.TryRegisterHook(
@@ -2250,7 +2205,7 @@ function Feature.RegisterHooks()
             pcall(function()
                 local curTxt = SafeStr(TextParam:get())
                 if curTxt ~= "" and not curTxt:find(mName, 1, true) then
-                    TextParam:set(Core.MakeText(curTxt .. "\n" .. mName))
+                    TextParam:set(Core.MakeText(curTxt .. " - " .. mName))
                 end
             end)
         end
