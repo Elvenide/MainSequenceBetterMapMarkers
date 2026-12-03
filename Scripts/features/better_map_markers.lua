@@ -1414,31 +1414,64 @@ local function SetActorNameProperties(actor, displayName)
 end
 
 local function SetContentWidgetName(mcw, displayName)
-    if not Core.IsValidObj(mcw) then return end
+    if not Core.IsValidObj(mcw) or not displayName or displayName == "" then return end
+    DumpClassSchemaOnce("MarkerContentWidget", mcw:GetClass())
     pcall(function()
         local setAny = false
-        local function walkAndSet(w, depth)
-            if setAny or depth > 5 or not Core.IsValidObj(w) then return end
-            local txt = ExtractTextFromWBPText(w)
-            if txt ~= "" and not txt:match("^%d+%.?%d*%s*[kKmM]+$") then
-                if SetWidgetTextSafe(w, displayName) then setAny = true end
-                return
-            end
-            if w.GetRootWidget then
-                local okR, rw = pcall(function() return w:GetRootWidget() end)
-                if okR and Core.IsValidObj(rw) then walkAndSet(rw, depth + 1) end
-            end
-            if w.GetChildrenCount and w.GetChildAt then
-                local okN, n = pcall(function() return tonumber(w:GetChildrenCount()) or 0 end)
-                if okN and n > 0 then
-                    for i = 0, math.min(n, 24) - 1 do
-                        local okC, child = pcall(function() return w:GetChildAt(i) end)
-                        if okC and Core.IsValidObj(child) then walkAndSet(child, depth + 1) end
+        -- 1. Direct property reflection on MarkerContentWidget (WBP_Marker_DefaultPin_C / WBP_HUDMarkerContent_C):
+        --    replaces any WBP_Text_C / TextBlock child property showing "Unspecified" (or named Title/Name/Label/Header)!
+        local cls = mcw:GetClass()
+        if Core.IsValidObj(cls) and cls.ForEachProperty then
+            cls:ForEachProperty(function(prop)
+                local pn = SafeStr(prop:GetFName())
+                local pt = SafeStr(prop:GetClass():GetFName())
+                local low = pn:lower()
+                if low:find("dist", 1, true) then return end
+                if pt == "ObjectProperty" then
+                    local okV, v = pcall(function() return mcw[pn] end)
+                    if okV and Core.IsValidObj(v) then
+                        local cur = ExtractTextFromWBPText(v)
+                        if cur:lower() == "unspecified"
+                           or (cur ~= "" and not cur:match("^%d+%.?%d*%s*[kKmM]+$") and (low:find("title", 1, true) or low:find("name", 1, true) or low:find("label", 1, true) or low:find("header", 1, true) or low:find("text", 1, true))) then
+                            if SetWidgetTextSafe(v, displayName) then setAny = true end
+                        end
+                    end
+                elseif pt == "TextProperty" and (low:find("title", 1, true) or low:find("name", 1, true) or low:find("label", 1, true)) then
+                    pcall(function() mcw[pn] = Core.MakeText(displayName) end)
+                elseif pt == "StrProperty" and (low:find("title", 1, true) or low:find("name", 1, true) or low:find("label", 1, true)) then
+                    pcall(function() mcw[pn] = displayName end)
+                end
+            end)
+        end
+
+        -- 2. Tree walk fallback (checks both WidgetTree.RootWidget and GetRootWidget)
+        if not setAny then
+            local function walkAndSet(w, depth)
+                if setAny or depth > 6 or not Core.IsValidObj(w) then return end
+                local txt = ExtractTextFromWBPText(w)
+                if txt ~= "" and not txt:match("^%d+%.?%d*%s*[kKmM]+$") then
+                    if SetWidgetTextSafe(w, displayName) then setAny = true end
+                    return
+                end
+                if Core.IsValidObj(w.WidgetTree) and Core.IsValidObj(w.WidgetTree.RootWidget) then
+                    walkAndSet(w.WidgetTree.RootWidget, depth + 1)
+                end
+                if w.GetRootWidget then
+                    local okR, rw = pcall(function() return w:GetRootWidget() end)
+                    if okR and Core.IsValidObj(rw) then walkAndSet(rw, depth + 1) end
+                end
+                if w.GetChildrenCount and w.GetChildAt then
+                    local okN, n = pcall(function() return tonumber(w:GetChildrenCount()) or 0 end)
+                    if okN and n > 0 then
+                        for i = 0, math.min(n, 24) - 1 do
+                            local okC, child = pcall(function() return w:GetChildAt(i) end)
+                            if okC and Core.IsValidObj(child) then walkAndSet(child, depth + 1) end
+                        end
                     end
                 end
             end
+            walkAndSet(mcw, 0)
         end
-        walkAndSet(mcw, 0)
     end)
 end
 
@@ -1780,16 +1813,38 @@ local function NavigateWorldMapToLocation(wx, wy, wz)
                     end
                 end)
 
-                if Core.IsValidObj(mp.MapView) then
-                    DumpClassSchemaOnce("BPO_MapView", mp.MapView:GetClass())
+                local mv = mp.MapView
+                local curLoc = mp.K2_GetActorLocation and mp:K2_GetActorLocation() or { X = 0, Y = 0, Z = 0 }
+                local curUnscaled = nil
+                if Core.IsValidObj(mv) and mv.GetUnscaledOffset then
+                    pcall(function() curUnscaled = mv:GetUnscaledOffset() end)
                 end
 
-                local curLoc = mp.K2_GetActorLocation and mp:K2_GetActorLocation() or { X = 0, Y = 0, Z = 0 }
-                Core.Log(string.format("[BetterMapMarkers] MapNav: cal=%s scale=%.6f curMap=(%.1f,%.1f,%.1f) -> targetMap=(%.1f,%.1f,%.1f)",
-                    tostring(calibrated), scale, curLoc.X or 0, curLoc.Y or 0, curLoc.Z or 0, mapX, mapY, mapZ))
+                Core.Log(string.format("[BetterMapMarkers] MapNav: scale=%.6f curMap=(%.1f,%.1f,%.1f) unscaled=(%.1f,%.1f,%.1f) -> targetWorld=(%.0f,%.0f,%.0f) targetMap=(%.1f,%.1f,%.1f)",
+                    scale, curLoc.X or 0, curLoc.Y or 0, curLoc.Z or 0,
+                    curUnscaled and curUnscaled.X or 0, curUnscaled and curUnscaled.Y or 0, curUnscaled and curUnscaled.Z or 0,
+                    targetWX, targetWY, targetWZ, mapX, mapY, mapZ))
 
-                -- Smoothly glide BP_MapPawn to targetMap using TargetCameraLocation + UseCameraInterp,
-                -- AND also update MapView / PanningInput state cleanly!
+                -- Update C++ UDMSMapView's WorldOffset via AddCameraOffset so panning/zooming NEVER snaps back!
+                if Core.IsValidObj(mv) then
+                    pcall(function()
+                        if curUnscaled and type(curUnscaled.X) == "number" and mv.AddCameraOffset then
+                            local dx = targetWX - curUnscaled.X
+                            local dy = targetWY - curUnscaled.Y
+                            local dz = targetWZ - curUnscaled.Z
+                            mv:AddCameraOffset({ X = dx, Y = dy, Z = dz })
+                        elseif mv.WorldOffset ~= nil then
+                            mv.WorldOffset.X = targetWX
+                            mv.WorldOffset.Y = targetWY
+                            mv.WorldOffset.Z = targetWZ
+                            if mv.AddCameraOffset then
+                                mv:AddCameraOffset({ X = 0.0, Y = 0.0, Z = 0.0 })
+                            end
+                        end
+                    end)
+                end
+
+                -- Also set TargetCameraLocation + UseCameraInterp = true so BP_MapPawn smoothly glides to targetMap!
                 pcall(function()
                     if mp.TargetCameraLocation ~= nil then
                         mp.TargetCameraLocation.X = mapX
