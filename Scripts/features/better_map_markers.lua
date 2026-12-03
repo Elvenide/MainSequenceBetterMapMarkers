@@ -1259,7 +1259,7 @@ local function ApplyStylingToBuiltinHudMarker(marker)
                             pcall(function()
                                 s:SetHorizontalAlignment(2)
                                 s:SetVerticalAlignment(2)
-                                s:SetPadding({ Left = 0.0, Top = 28.0, Right = 0.0, Bottom = 0.0 })
+                                s:SetPadding({ Left = 0.0, Top = 0.0, Right = 0.0, Bottom = 0.0 })
                             end)
                         end
                     elseif parent.AddChild then
@@ -1280,17 +1280,17 @@ local function ApplyStylingToBuiltinHudMarker(marker)
             end
             if marker.OnScreen == false then
                 nameW:SetVisibility(3) -- HitTestInvisible
-                -- Keep NameWidget aligned directly below DistanceText (sync both CanvasPanel slot position and RenderTransform)
+                -- Keep NameWidget tightly aligned directly below DistanceText (16px line height, no extra padding gap!)
                 if cached.NameParentCls == "CanvasPanel" and Core.IsValidObj(dt.Slot) and Core.IsValidObj(nameW.Slot) then
                     local okPos, pos = pcall(function() return dt.Slot:GetPosition() end)
                     if okPos and pos and type(pos.X) == "number" and type(pos.Y) == "number" then
-                        nameW.Slot:SetPosition({ X = pos.X, Y = pos.Y + 18.0 })
+                        nameW.Slot:SetPosition({ X = pos.X, Y = pos.Y + 16.0 })
                     end
                 end
                 if dt.RenderTransform and dt.RenderTransform.Translation and nameW.SetRenderTranslation then
                     local tr = dt.RenderTransform.Translation
                     if type(tr.X) == "number" and type(tr.Y) == "number" then
-                        nameW:SetRenderTranslation({ X = tr.X, Y = tr.Y + 18.0 })
+                        nameW:SetRenderTranslation({ X = tr.X, Y = tr.Y + 16.0 })
                     end
                 end
             else
@@ -1449,12 +1449,17 @@ local function CreateNativeMarkerInManager(mgr, actor, displayName, rgb)
         end
     end)
 
-    -- Snapshot existing WBP_HUDMarker_C instances so we can identify the newly created one
+    -- Snapshot existing WBP_HUDMarker_C instances (and grab a built-in pinned marker's exact LifetimeEnd for reference!)
     local before = {}
+    local builtinLifetimeEnd = 0.0
     local okB, listB = pcall(FindAllOf, "WBP_HUDMarker_C")
     if okB and listB then
         for _, w in ipairs(listB) do
-            if Core.IsValidObj(w) then before[w:GetAddress()] = true end
+            if Core.IsValidObj(w) then
+                before[w:GetAddress()] = true
+                local le = tonumber(w.LifetimeEnd)
+                if le ~= nil then builtinLifetimeEnd = le end
+            end
         end
     end
 
@@ -1462,13 +1467,13 @@ local function CreateNativeMarkerInManager(mgr, actor, displayName, rgb)
     local created = nil
 
     -- Call Main Sequence's exact native WBP_HUDMarkerManager_C:ShowHUDMarker(HUD Marker Actor, Lifetime)
-    -- Verified schema: ShowHUDMarker(HUD Marker Actor:InterfaceProperty, Lifetime:DoubleProperty)
+    -- CRITICAL: Lifetime = 0.0 means infinite! Passing -1.0 set LifetimeEnd = GameTime - 1s, causing immediate destruction on next Tick!
     pcall(function()
         if mgr.ShowHUDMarker then
-            mgr:ShowHUDMarker(actor, -1.0)
+            mgr:ShowHUDMarker(actor, 0.0)
         elseif mgr.CreateHUDMarker then
             local outWidget = {}
-            mgr:CreateHUDMarker(actor, -1.0, outWidget)
+            mgr:CreateHUDMarker(actor, 0.0, outWidget)
             if Core.IsValidObj(outWidget.Widget) then created = outWidget.Widget end
         end
     end)
@@ -1490,8 +1495,8 @@ local function CreateNativeMarkerInManager(mgr, actor, displayName, rgb)
         local addr = created:GetAddress()
         TrackedHudMarkers[addr] = { Widget = created, Name = displayName, CustomColor = rgb, IsCustom = true }
         pcall(function()
-            if created["Set Lifetime"] then created["Set Lifetime"](created, -1.0) end
-            created.LifetimeEnd = -1.0
+            if created["Set Lifetime"] then created["Set Lifetime"](created, 0.0) end
+            created.LifetimeEnd = builtinLifetimeEnd
             if created["Set Colour"] then created["Set Colour"](created, lc) end
             created.Colour = lc
             if Core.IsValidObj(created.MarkerContentWidget) then
@@ -1499,7 +1504,8 @@ local function CreateNativeMarkerInManager(mgr, actor, displayName, rgb)
             end
         end)
         pcall(ApplyStylingToBuiltinHudMarker, created)
-        Core.Log(string.format("[BetterMapMarkers] Spawned NATIVE WBP_HUDMarker_C via ShowHUDMarker for '%s'", tostring(displayName)))
+        Core.Log(string.format("[BetterMapMarkers] Spawned NATIVE WBP_HUDMarker_C via ShowHUDMarker for '%s' (lifetimeEnd=%.1f)",
+            tostring(displayName), tonumber(created.LifetimeEnd) or 0))
     else
         Core.Log(string.format("[BetterMapMarkers] Warning: ShowHUDMarker did not produce a WBP_HUDMarker_C for '%s'", tostring(displayName)))
     end
@@ -1711,16 +1717,47 @@ local function NavigateWorldMapToLocation(wx, wy, wz)
                     end
                 end)
 
-                local mapX = (tonumber(wx) or 0.0) * scale
-                local mapY = (tonumber(wy) or 0.0) * scale
-                local mapZ = (tonumber(wz) or 0.0) * scale
-                local mapPos = { X = mapX, Y = mapY, Z = mapZ }
+                local targetWX, targetWY, targetWZ = tonumber(wx) or 0.0, tonumber(wy) or 0.0, tonumber(wz) or 0.0
+                local mapX, mapY, mapZ = targetWX * scale, targetWY * scale, targetWZ * scale
+                local calibrated = false
 
-                Core.Log(string.format("[BetterMapMarkers] MapNav: scale=%.6f world=(%.0f,%.0f,%.0f) -> map=(%.1f,%.1f,%.1f)",
-                    scale, tonumber(wx) or 0, tonumber(wy) or 0, tonumber(wz) or 0, mapX, mapY, mapZ))
+                -- Calibrate Sector map origin (subtracting CenterChunk!) using any BP_MapActorBase_C whose
+                -- SimulationObject has a real world location: W_map = S_map + (W_world - S_world) * scale!
+                pcall(function()
+                    local okMA, mapActors = pcall(FindAllOf, "BP_MapActorBase_C")
+                    if okMA and mapActors then
+                        for _, ma in ipairs(mapActors) do
+                            if Core.IsValidObj(ma) and ma.K2_GetActorLocation and ma.GetSimulationObject then
+                                local sim = ma:GetSimulationObject()
+                                if Core.IsValidObj(sim) then
+                                    local sWorld = nil
+                                    if sim.GetWorldLocation then
+                                        sWorld = sim:GetWorldLocation()
+                                    elseif sim.K2_GetActorLocation then
+                                        sWorld = sim:K2_GetActorLocation()
+                                    end
+                                    if sWorld and type(sWorld.X) == "number" and (math.abs(sWorld.X) > 100.0 or math.abs(sWorld.Y) > 100.0) then
+                                        local sMap = ma:K2_GetActorLocation()
+                                        if sMap and type(sMap.X) == "number" then
+                                            mapX = sMap.X + (targetWX - sWorld.X) * scale
+                                            mapY = sMap.Y + (targetWY - sWorld.Y) * scale
+                                            mapZ = sMap.Z + (targetWZ - sWorld.Z) * scale
+                                            calibrated = true
+                                            break
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end)
+
+                local curLoc = mp.K2_GetActorLocation and mp:K2_GetActorLocation() or { X = 0, Y = 0, Z = 0 }
+                Core.Log(string.format("[BetterMapMarkers] MapNav: cal=%s scale=%.6f curMap=(%.1f,%.1f,%.1f) -> targetMap=(%.1f,%.1f,%.1f)",
+                    tostring(calibrated), scale, curLoc.X or 0, curLoc.Y or 0, curLoc.Z or 0, mapX, mapY, mapZ))
 
                 -- Mutate TargetCameraLocation's FVector fields IN-PLACE and enable UseCameraInterp so BP_MapPawn:ReceiveTick
-                -- smoothly glides to the waypoint (and subsequent pan/zoom starts from this new TargetCameraLocation!).
+                -- smoothly glides to the waypoint inside Sector bounds (and subsequent pan/zoom stays right there!).
                 pcall(function()
                     if mp.TargetCameraLocation ~= nil then
                         mp.TargetCameraLocation.X = mapX
