@@ -2002,20 +2002,17 @@ local function NavigateWorldMapToLocation(wx, wy, wz)
                 local mv = mp.MapView
                 local curLoc = mp.K2_GetActorLocation and mp:K2_GetActorLocation() or { X = 0, Y = 0, Z = 0 }
 
-                -- Call C++ UDMSMapView::AddCameraOffset(FFPVector) with the exact Q16.16 fixed-point delta!
-                -- (Nested struct writes like vl.X.Value = ... only mutate a Lua copy in UE4SS, whereas AddCameraOffset updates C++ directly!)
+                -- Call C++ UDMSMapView::AddCameraOffset(FFPVector) with the EXACT delta in meters from curLoc / scale!
+                -- (Avoids 2048m chunk wrap errors from comparing against CenterChunk/UnscaledOffset!)
                 local vlInfo = "none"
                 if Core.IsValidObj(mv) and mv.ViewLocation ~= nil and mv.AddCameraOffset then
                     local okAdd, errAdd = pcall(function()
-                        local unscaled = mv.GetUnscaledOffset and mv:GetUnscaledOffset() or nil
-                        local ox = (unscaled and tonumber(unscaled.X)) or 0.0
-                        local oy = (unscaled and tonumber(unscaled.Y)) or 0.0
-                        local oz = (unscaled and tonumber(unscaled.Z)) or 0.0
-                        local targetVlX = (targetWX - ox) * 0.01
-                        local targetVlY = (targetWY - oy) * 0.01
-                        local targetVlZ = (targetWZ - oz) * 0.01
-                        local curVlX, curVlY, curVlZ = Core.GetFPVector(mv.ViewLocation)
-                        local dX, dY, dZ = targetVlX - curVlX, targetVlY - curVlY, targetVlZ - curVlZ
+                        local curWorldX = (curLoc.X or 0.0) / scale
+                        local curWorldY = (curLoc.Y or 0.0) / scale
+                        local curWorldZ = (curLoc.Z or 0.0) / scale
+                        local dX = (targetWX - curWorldX) * 0.01
+                        local dY = (targetWY - curWorldY) * 0.01
+                        local dZ = (targetWZ - curWorldZ) * 0.01
                         local fpDelta = {
                             X = { Value = math.floor(dX * 65536.0 + 0.5) },
                             Y = { Value = math.floor(dY * 65536.0 + 0.5) },
@@ -2023,8 +2020,8 @@ local function NavigateWorldMapToLocation(wx, wy, wz)
                         }
                         mv:AddCameraOffset(fpDelta)
                         local afterX, afterY, afterZ = Core.GetFPVector(mv.ViewLocation)
-                        vlInfo = string.format("before=(%.1f,%.1f,%.1f) delta=(%.1f,%.1f,%.1f) after=(%.1f,%.1f,%.1f)",
-                            curVlX, curVlY, curVlZ, dX, dY, dZ, afterX, afterY, afterZ)
+                        vlInfo = string.format("delta=(%.1f,%.1f,%.1f) after=(%.1f,%.1f,%.1f)",
+                            dX, dY, dZ, afterX, afterY, afterZ)
                     end)
                     if not okAdd then
                         vlInfo = "AddCameraOffset_err=" .. tostring(errAdd)
@@ -2602,11 +2599,12 @@ function Feature.RegisterHooks()
         end
     )
 
-    -- 4. Native WBP_HUDMarker_C hooks (ZERO per-frame SetOffscreenRotation hook -> full 120 FPS!):
-    --    Only hook rare SetOnScreen & Construct events; 50ms timer syncs off-screen NameWidget offsets cleanly!
+    -- 4. Native WBP_HUDMarker_C hooks (ZERO per-frame hooks -> flat 120 FPS!):
+    --    CRITICAL: SetOnScreen runs EVERY FRAME in Tick (with an internal == guard)!
+    --    Hook UpdateOnScreen (ONLY fires when a marker actually transitions on/off-screen!) + Construct (once on spawn).
     for _, spec in ipairs({
-        { "BMM_HUDMarker_SetOnScreen", "/Game/Blueprints/Widgets/HUDs/WBP_HUDMarker.WBP_HUDMarker_C:SetOnScreen" },
-        { "BMM_HUDMarker_Construct",   "/Game/Blueprints/Widgets/HUDs/WBP_HUDMarker.WBP_HUDMarker_C:Construct" },
+        { "BMM_HUDMarker_UpdateOnScreen", "/Game/Blueprints/Widgets/HUDs/WBP_HUDMarker.WBP_HUDMarker_C:UpdateOnScreen" },
+        { "BMM_HUDMarker_Construct",      "/Game/Blueprints/Widgets/HUDs/WBP_HUDMarker.WBP_HUDMarker_C:Construct" },
     }) do
         Core.TryRegisterHook(spec[1], spec[2], function(Context)
             local marker = Context:get()
