@@ -1895,7 +1895,7 @@ local TrackedDistanceTexts = {} -- distanceTextAddr -> markerName (for O(1) WBP_
 local function IsWarpJumpMarker(marker, mName)
     if type(mName) == "string" then
         local low = mName:lower()
-        if low:find("jump target", 1, true) or low:find("warp", 1, true) or low:find("jump destination", 1, true) then
+        if low == "jump target" or low == "warp target" or low == "warp destination" or low == "jump destination" then
             return true
         end
     end
@@ -1910,7 +1910,7 @@ local function IsWarpJumpMarker(marker, mName)
             for _, o in ipairs(objs) do
                 if Core.IsValidObj(o) then
                     local cn = SafeStr(o:GetClass():GetFName()):lower()
-                    if cn:find("jumptarget", 1, true) or cn:find("warp", 1, true) then
+                    if cn:find("jumptarget", 1, true) then
                         isJump = true
                         return
                     end
@@ -3071,14 +3071,15 @@ local function EnhanceMapObjectEntry(entry, pc, isPlayerRow)
 
     -- Never customize warp jump destination markers or asteroid/resource markers
     local titleLow = titleStr:lower()
-    if titleLow:find("asteroid", 1, true) or titleLow:find("jump target", 1, true)
-        or titleLow:find("warp", 1, true) or titleLow:find("jump destination", 1, true) then
+    if titleLow:find("asteroid", 1, true)
+        or titleLow == "jump target" or titleLow == "warp target"
+        or titleLow == "warp destination" or titleLow == "jump destination" then
         return
     end
     if Core.IsValidObj(so) then
         local soClsLow = SafeStr(so:GetClass():GetFName()):lower()
         if soClsLow:find("asteroid", 1, true) or soClsLow:find("resource", 1, true)
-            or soClsLow:find("jumptarget", 1, true) or soClsLow:find("warp", 1, true) then
+            or soClsLow:find("jumptarget", 1, true) then
             return
         end
     end
