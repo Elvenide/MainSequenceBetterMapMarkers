@@ -1264,7 +1264,7 @@ local function OpenMarkerSettingsDialog()
     pcall(function()
         win:SetWindowName(Core.MakeText("Map Marker Settings"))
         win:AddToViewport(75)
-        win:SetAnchorsInViewport({ Minimum = { X = 0.35, Y = 0.24 }, Maximum = { X = 0.65, Y = 0.72 } })
+        win:SetAnchorsInViewport({ Minimum = { X = 0.35, Y = 0.36 }, Maximum = { X = 0.65, Y = 0.64 } })
         if Core.IsValidObj(win.WBP_WindowHeader) and Core.IsValidObj(win.WBP_WindowHeader.CloseButton) then
             Core.RegisterWBPButtonClick(win.WBP_WindowHeader.CloseButton, function()
                 ExecuteInGameThreadWithDelay(10, CloseMarkerSettingsDialog)
@@ -1420,7 +1420,11 @@ local function OpenUnifiedMarkerDialog(opts)
     pcall(function()
         win:SetWindowName(Core.MakeText(winTitle))
         win:AddToViewport(70)
-        win:SetAnchorsInViewport({ Minimum = { X = 0.34, Y = 0.17 }, Maximum = { X = 0.66, Y = 0.83 } })
+        if isWaypoint then
+            win:SetAnchorsInViewport({ Minimum = { X = 0.34, Y = 0.25 }, Maximum = { X = 0.66, Y = 0.75 } })
+        else
+            win:SetAnchorsInViewport({ Minimum = { X = 0.34, Y = 0.29 }, Maximum = { X = 0.66, Y = 0.71 } })
+        end
         if Core.IsValidObj(win.WBP_WindowHeader) and Core.IsValidObj(win.WBP_WindowHeader.CloseButton) then
             Core.RegisterWBPButtonClick(win.WBP_WindowHeader.CloseButton, function()
                 ExecuteInGameThreadWithDelay(10, CloseWaypointDialog)
