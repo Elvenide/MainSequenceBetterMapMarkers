@@ -537,6 +537,7 @@ local function CreateOverlayButton(parentWin, pc, outer, labelStr, bgColor, widt
     return box, btn, fillBorder, txtWidget
 end
 
+local CachedGearIconTex = nil
 local CachedPaletteIconTex = nil
 local CachedEditIconTex = nil
 local CachedDeleteIconTex = nil
@@ -554,6 +555,11 @@ local function LoadTextureCached(path, cur)
         end
     end)
     return res
+end
+
+local function GetGearIconTexture()
+    CachedGearIconTex = LoadTextureCached(PATHS.GearIconTex, CachedGearIconTex)
+    return CachedGearIconTex
 end
 
 local function GetPaletteIconTexture()
@@ -875,6 +881,11 @@ local ActiveWpButtons = {}
 local ActiveWpPalWidget = nil
 local WpDialogHadCursor = false
 
+local ActiveSettingsWin = nil
+local ActiveSettingsButtons = {}
+local SettingsDialogHadCursor = false
+local EvaluateAllMarkerRulesNow = nil
+
 local function IsWorldMapOpen()
     local pc = Core.GetLocalPlayerController()
     if not Core.IsValidObj(pc) then return false end
@@ -885,6 +896,104 @@ local function IsWorldMapOpen()
         end
     end)
     return open
+end
+
+-- Native-styled collapsible select menu (chamfered WBP_Button_C header + inline dropdown list)
+local function CreateSelectMenu(parentWin, pc, outer, btnRegistry, labelStr, options, initialKey, onChanged)
+    local wrapper = Core.CreateRawWidget(PATHS.VerticalBoxClass, outer)
+    local row = Core.CreateRawWidget(PATHS.HorizontalBoxClass, outer)
+    if not (Core.IsValidObj(wrapper) and Core.IsValidObj(row)) then return nil end
+
+    local curKey = initialKey
+    local isOpen = false
+
+    local lbl = Core.CreateUserWidget(PATHS.WBPTextClass, parentWin, pc)
+    if Core.IsValidObj(lbl) then
+        pcall(function() lbl:SetSize(13); lbl:SetText(Core.MakeText(labelStr)) end)
+        local lSlot = row:AddChildToHorizontalBox(lbl)
+        if Core.IsValidObj(lSlot) then
+            pcall(function()
+                lSlot:SetSize({ SizeRule = 1, Value = 1.0 })
+                lSlot:SetVerticalAlignment(2)
+                lSlot:SetPadding({ Left = 0.0, Top = 2.0, Right = 8.0, Bottom = 2.0 })
+            end)
+        end
+    end
+
+    local listBorder = Core.CreateRawWidget(PATHS.BorderClass, outer)
+    local listBox = Core.CreateRawWidget(PATHS.VerticalBoxClass, outer)
+    local hdrTxtWidget = nil
+
+    local function setOpen(open)
+        isOpen = open
+        if Core.IsValidObj(listBorder) then
+            pcall(function() listBorder:SetVisibility(open and 0 or 1) end)
+        end
+        if Core.IsValidObj(hdrTxtWidget) then
+            local curLabel = GetOptionLabel(options, curKey)
+            pcall(function() hdrTxtWidget:SetText(Core.MakeText(curLabel .. (open and "  ▲" or "  ▼"))) end)
+        end
+    end
+
+    local hdrBox, hdrBtn, _, hTxt = CreateOverlayButton(parentWin, pc, outer, GetOptionLabel(options, curKey) .. "  ▼", nil, 180.0, 28.0, function()
+        setOpen(not isOpen)
+    end)
+    hdrTxtWidget = hTxt
+    if Core.IsValidObj(hdrBox) then
+        if btnRegistry then btnRegistry[#btnRegistry + 1] = hdrBtn end
+        row:AddChildToHorizontalBox(hdrBox)
+    end
+    wrapper:AddChildToVerticalBox(row)
+
+    if Core.IsValidObj(listBorder) and Core.IsValidObj(listBox) then
+        pcall(function()
+            listBorder:SetBrushColor({ R = 0.06, G = 0.07, B = 0.09, A = 0.96 })
+            listBorder:SetPadding({ Left = 4.0, Top = 4.0, Right = 4.0, Bottom = 4.0 })
+            listBorder:SetVisibility(1) -- Collapsed initially
+            listBorder:AddChild(listBox)
+        end)
+        for _, opt in ipairs(options) do
+            local optKey, optLabel = opt.key, opt.label
+            local optBox, optBtn = CreateOverlayButton(parentWin, pc, outer, optLabel, nil, 172.0, 24.0, function()
+                curKey = optKey
+                setOpen(false)
+                if type(onChanged) == "function" then onChanged(optKey) end
+            end)
+            if Core.IsValidObj(optBox) then
+                if btnRegistry then btnRegistry[#btnRegistry + 1] = optBtn end
+                local oSlot = listBox:AddChildToVerticalBox(optBox)
+                if Core.IsValidObj(oSlot) then
+                    pcall(function() oSlot:SetPadding({ Left = 0.0, Top = 1.0, Right = 0.0, Bottom = 1.0 }); oSlot:SetHorizontalAlignment(3) end)
+                end
+            end
+        end
+        local bSlot = wrapper:AddChildToVerticalBox(listBorder)
+        if Core.IsValidObj(bSlot) then
+            pcall(function() bSlot:SetHorizontalAlignment(3); bSlot:SetPadding({ Left = 0.0, Top = 2.0, Right = 0.0, Bottom = 4.0 }) end)
+        end
+    end
+
+    return wrapper
+end
+
+local function CloseMarkerSettingsDialog()
+    local wasOpen = Core.IsValidObj(ActiveSettingsWin)
+    local keepCursor = SettingsDialogHadCursor or IsWorldMapOpen()
+    SettingsDialogHadCursor = false
+    for _, b in ipairs(ActiveSettingsButtons) do
+        Core.UnregisterWBPButtonClick(b)
+    end
+    ActiveSettingsButtons = {}
+    if wasOpen then
+        if Core.IsValidObj(ActiveSettingsWin.WBP_WindowHeader) and Core.IsValidObj(ActiveSettingsWin.WBP_WindowHeader.CloseButton) then
+            Core.UnregisterWBPButtonClick(ActiveSettingsWin.WBP_WindowHeader.CloseButton)
+        end
+        pcall(function() ActiveSettingsWin:RemoveFromParent() end)
+    end
+    ActiveSettingsWin = nil
+    if wasOpen then
+        SetCursorMode(Core.GetLocalPlayerController(), nil, keepCursor)
+    end
 end
 
 local function CloseWaypointDialog()
@@ -907,16 +1016,125 @@ local function CloseWaypointDialog()
     end
     ActiveWpWin = nil
     if wasOpen then
-        -- Preserve mouse cursor when closing Edit Waypoint from inside the World Map!
+        -- Preserve mouse cursor when closing Edit Marker/Waypoint from inside the World Map!
         SetCursorMode(Core.GetLocalPlayerController(), nil, keepCursor)
     end
 end
 
-local function OpenWaypointDialog(existingWp)
+local function OpenMarkerSettingsDialog()
     ClosePalettePopup()
+    CloseWaypointDialog()
+    if Core.IsValidObj(ActiveSettingsWin) then
+        CloseMarkerSettingsDialog()
+        return
+    end
+
+    local pc = Core.GetLocalPlayerController()
+    if not Core.IsValidObj(pc) then return end
+    SettingsDialogHadCursor = (pc.bShowMouseCursor == true) or IsWorldMapOpen()
+
+    local win = Core.CreateUserWidget(PATHS.WindowBaseClass, pc, pc)
+    if not Core.IsValidObj(win) then return end
+    ActiveSettingsWin = win
+
+    pcall(function()
+        win:SetWindowName(Core.MakeText("Map Marker Settings"))
+        win:AddToViewport(75)
+        win:SetAnchorsInViewport({ Minimum = { X = 0.35, Y = 0.24 }, Maximum = { X = 0.65, Y = 0.72 } })
+        if Core.IsValidObj(win.WBP_WindowHeader) and Core.IsValidObj(win.WBP_WindowHeader.CloseButton) then
+            Core.RegisterWBPButtonClick(win.WBP_WindowHeader.CloseButton, function()
+                ExecuteInGameThreadWithDelay(10, CloseMarkerSettingsDialog)
+            end)
+        end
+    end)
+
+    local outer = Core.GetWidgetOuter(win)
+    local rootV = Core.CreateRawWidget(PATHS.VerticalBoxClass, outer)
+    if not Core.IsValidObj(rootV) then
+        CloseMarkerSettingsDialog()
+        return
+    end
+    AttachToWindowBase(win, rootV)
+
+    local descLbl = Core.CreateUserWidget(PATHS.WBPTextClass, win, pc)
+    if Core.IsValidObj(descLbl) then
+        pcall(function()
+            descLbl:SetSize(11)
+            descLbl:SetText(Core.MakeText("Default visibility rules for all markers set to Inherit:"))
+        end)
+        local ds = rootV:AddChildToVerticalBox(descLbl)
+        if Core.IsValidObj(ds) then pcall(function() ds:SetPadding({ Left = 0.0, Top = 0.0, Right = 0.0, Bottom = 10.0 }) end) end
+    end
+
+    local selDist = State.defaultDistance or "any"
+    local selEnv  = State.defaultEnvironment or "everywhere"
+
+    local distSel = CreateSelectMenu(win, pc, outer, ActiveSettingsButtons, "Max Distance:", DISTANCE_OPTIONS_GLOBAL, selDist, function(k)
+        selDist = k
+    end)
+    if Core.IsValidObj(distSel) then
+        local ds = rootV:AddChildToVerticalBox(distSel)
+        if Core.IsValidObj(ds) then pcall(function() ds:SetPadding({ Left = 0.0, Top = 0.0, Right = 0.0, Bottom = 8.0 }) end) end
+    end
+
+    local envSel = CreateSelectMenu(win, pc, outer, ActiveSettingsButtons, "Environment:", ENVIRONMENT_OPTIONS_GLOBAL, selEnv, function(k)
+        selEnv = k
+    end)
+    if Core.IsValidObj(envSel) then
+        local es = rootV:AddChildToVerticalBox(envSel)
+        if Core.IsValidObj(es) then pcall(function() es:SetPadding({ Left = 0.0, Top = 0.0, Right = 0.0, Bottom = 8.0 }) end) end
+    end
+
+    local vSpacer = Core.CreateRawWidget(PATHS.SpacerClass, outer)
+    if Core.IsValidObj(vSpacer) then
+        local vs = rootV:AddChildToVerticalBox(vSpacer)
+        if Core.IsValidObj(vs) then pcall(function() vs:SetSize({ SizeRule = 1, Value = 1.0 }) end) end
+    end
+
+    local btnRow = Core.CreateRawWidget(PATHS.HorizontalBoxClass, outer)
+    if Core.IsValidObj(btnRow) then
+        local cancelBox, cancelBtn = CreateOverlayButton(win, pc, outer, "Cancel", nil, 104.0, 34.0, function()
+            CloseMarkerSettingsDialog()
+        end)
+        if Core.IsValidObj(cancelBox) then
+            ActiveSettingsButtons[#ActiveSettingsButtons + 1] = cancelBtn
+            btnRow:AddChildToHorizontalBox(cancelBox)
+        end
+
+        local hSpacer = Core.CreateRawWidget(PATHS.SpacerClass, outer)
+        if Core.IsValidObj(hSpacer) then
+            local hs = btnRow:AddChildToHorizontalBox(hSpacer)
+            if Core.IsValidObj(hs) then pcall(function() hs:SetSize({ SizeRule = 1, Value = 1.0 }) end) end
+        end
+
+        local saveBox, saveBtn = CreateOverlayButton(win, pc, outer, "Save", nil, 104.0, 34.0, function()
+            State.defaultDistance = selDist
+            State.defaultEnvironment = selEnv
+            SaveStateToDisk()
+            CloseMarkerSettingsDialog()
+            if EvaluateAllMarkerRulesNow then pcall(EvaluateAllMarkerRulesNow) end
+        end)
+        if Core.IsValidObj(saveBox) then
+            ActiveSettingsButtons[#ActiveSettingsButtons + 1] = saveBtn
+            btnRow:AddChildToHorizontalBox(saveBox)
+        end
+        rootV:AddChildToVerticalBox(btnRow)
+    end
+
+    SetCursorMode(pc, win, true)
+end
+
+-- Unified Create/Edit Marker dialog:
+--   waypointMode = true  -> Create or Edit a Custom Waypoint (with rename box + top-right trash delete)
+--   waypointMode = false -> Edit a Vanilla or Player marker (colour + distance/environment rules, no rename/delete)
+local function OpenUnifiedMarkerDialog(opts)
+    ClosePalettePopup()
+    CloseMarkerSettingsDialog()
+    local existingWp = opts and opts.waypoint or nil
+    local isWaypoint = (opts == nil) or (opts.isWaypoint ~= false)
     if Core.IsValidObj(ActiveWpWin) then
         CloseWaypointDialog()
-        if not existingWp then return end
+        if isWaypoint and not existingWp then return end
     end
 
     local pc = Core.GetLocalPlayerController()
@@ -927,37 +1145,52 @@ local function OpenWaypointDialog(existingWp)
 
     -- Place new waypoints at the camera's exact position (not the player's feet!)
     local wx, wy, wz = 0.0, 0.0, 0.0
-    if existingWp then
-        wx, wy, wz = existingWp.x, existingWp.y, existingWp.z
-    else
-        local gotCam = false
-        pcall(function()
-            local camMgr = pc.PlayerCameraManager
-            if Core.IsValidObj(camMgr) and camMgr.GetCameraLocation then
-                local cloc = camMgr:GetCameraLocation()
-                if cloc and type(cloc.X) == "number" then
-                    wx, wy, wz = cloc.X, cloc.Y or 0.0, cloc.Z or 0.0
-                    gotCam = true
+    if isWaypoint then
+        if existingWp then
+            wx, wy, wz = existingWp.x, existingWp.y, existingWp.z
+        else
+            local gotCam = false
+            pcall(function()
+                local camMgr = pc.PlayerCameraManager
+                if Core.IsValidObj(camMgr) and camMgr.GetCameraLocation then
+                    local cloc = camMgr:GetCameraLocation()
+                    if cloc and type(cloc.X) == "number" then
+                        wx, wy, wz = cloc.X, cloc.Y or 0.0, cloc.Z or 0.0
+                        gotCam = true
+                    end
                 end
-            end
-        end)
-        if not gotCam and Core.IsValidObj(pc.Pawn) then
-            local okL, loc = pcall(function() return pc.Pawn:K2_GetActorLocation() end)
-            if okL and loc then
-                wx, wy, wz = tonumber(loc.X) or 0.0, tonumber(loc.Y) or 0.0, tonumber(loc.Z) or 0.0
+            end)
+            if not gotCam and Core.IsValidObj(pc.Pawn) then
+                local okL, loc = pcall(function() return pc.Pawn:K2_GetActorLocation() end)
+                if okL and loc then
+                    wx, wy, wz = tonumber(loc.X) or 0.0, tonumber(loc.Y) or 0.0, tonumber(loc.Z) or 0.0
+                end
             end
         end
     end
 
-    local selectedColor = existingWp and existingWp.color or { R = DEFAULT_WP_COLOR.R, G = DEFAULT_WP_COLOR.G, B = DEFAULT_WP_COLOR.B }
+    local markerKey   = opts and opts.markerKey or nil
+    local markerTitle = opts and opts.markerTitle or ""
+    local selectedColor
+    local selDist, selEnv
+    if isWaypoint then
+        selectedColor = existingWp and existingWp.color or { R = DEFAULT_WP_COLOR.R, G = DEFAULT_WP_COLOR.G, B = DEFAULT_WP_COLOR.B }
+        selDist = (existingWp and existingWp.distance) or "inherit"
+        selEnv  = (existingWp and existingWp.environment) or "inherit"
+    else
+        selectedColor = (opts and opts.initialColor) or GetMarkerColor(markerKey, DEFAULT_COLOR)
+        selDist, selEnv = GetMarkerRuleOverride(markerKey)
+    end
+
     local win = Core.CreateUserWidget(PATHS.WindowBaseClass, pc, pc)
     if not Core.IsValidObj(win) then return end
     ActiveWpWin = win
 
+    local winTitle = isWaypoint and (existingWp and "Edit Waypoint" or "Create Waypoint") or ("Edit Marker: " .. markerTitle)
     pcall(function()
-        win:SetWindowName(Core.MakeText(existingWp and "Edit Waypoint" or "Create Waypoint"))
+        win:SetWindowName(Core.MakeText(winTitle))
         win:AddToViewport(70)
-        win:SetAnchorsInViewport({ Minimum = { X = 0.35, Y = 0.28 }, Maximum = { X = 0.65, Y = 0.68 } })
+        win:SetAnchorsInViewport({ Minimum = { X = 0.34, Y = 0.17 }, Maximum = { X = 0.66, Y = 0.83 } })
         if Core.IsValidObj(win.WBP_WindowHeader) and Core.IsValidObj(win.WBP_WindowHeader.CloseButton) then
             Core.RegisterWBPButtonClick(win.WBP_WindowHeader.CloseButton, function()
                 ExecuteInGameThreadWithDelay(10, CloseWaypointDialog)
@@ -973,55 +1206,58 @@ local function OpenWaypointDialog(existingWp)
     end
     AttachToWindowBase(win, rootV)
 
-    -- 1. Top row: "Waypoint Name" label on left + square-bordered Trash Delete icon button on top-right (Edit mode)
-    local topRow = Core.CreateRawWidget(PATHS.HorizontalBoxClass, outer)
-    if Core.IsValidObj(topRow) then
-        local nameLbl = Core.CreateUserWidget(PATHS.WBPTextClass, win, pc)
-        if Core.IsValidObj(nameLbl) then
-            pcall(function() nameLbl:SetSize(13); nameLbl:SetText(Core.MakeText("Waypoint Name")) end)
-            local lSlot = topRow:AddChildToHorizontalBox(nameLbl)
-            if Core.IsValidObj(lSlot) then
-                pcall(function()
-                    lSlot:SetSize({ SizeRule = 1, Value = 1.0 }) -- Fill
-                    lSlot:SetVerticalAlignment(2) -- Center
-                end)
-            end
-        end
-        if existingWp then
-            local delTex = GetDeleteIconTexture()
-            local delBox, delBtn = CreateNativeIconButton(win, pc, outer, delTex, BORDER_WHITE, 30.0, function()
-                for i = #State.waypoints, 1, -1 do
-                    if State.waypoints[i].id == existingWp.id then
-                        table.remove(State.waypoints, i)
-                        break
-                    end
+    local nameInput = nil
+    if isWaypoint then
+        -- 1. Top row: "Waypoint Name" label on left + square-bordered Trash Delete icon button on top-right (Edit mode)
+        local topRow = Core.CreateRawWidget(PATHS.HorizontalBoxClass, outer)
+        if Core.IsValidObj(topRow) then
+            local nameLbl = Core.CreateUserWidget(PATHS.WBPTextClass, win, pc)
+            if Core.IsValidObj(nameLbl) then
+                pcall(function() nameLbl:SetSize(13); nameLbl:SetText(Core.MakeText("Waypoint Name")) end)
+                local lSlot = topRow:AddChildToHorizontalBox(nameLbl)
+                if Core.IsValidObj(lSlot) then
+                    pcall(function()
+                        lSlot:SetSize({ SizeRule = 1, Value = 1.0 })
+                        lSlot:SetVerticalAlignment(2)
+                    end)
                 end
-                SaveStateToDisk()
-                CloseWaypointDialog()
-                if EnsureHudOverlay then pcall(EnsureHudOverlay) end
-                if RefreshAllMapMarkersPanels then pcall(RefreshAllMapMarkersPanels) end
-            end)
-            if Core.IsValidObj(delBox) then
-                ActiveWpButtons[#ActiveWpButtons + 1] = delBtn
-                local dSlot = topRow:AddChildToHorizontalBox(delBox)
-                if Core.IsValidObj(dSlot) then pcall(function() dSlot:SetVerticalAlignment(2) end) end
             end
+            if existingWp then
+                local delTex = GetDeleteIconTexture()
+                local delBox, delBtn = CreateNativeIconButton(win, pc, outer, delTex, BORDER_WHITE, 30.0, function()
+                    for i = #State.waypoints, 1, -1 do
+                        if State.waypoints[i].id == existingWp.id then
+                            table.remove(State.waypoints, i)
+                            break
+                        end
+                    end
+                    SaveStateToDisk()
+                    CloseWaypointDialog()
+                    if EnsureHudOverlay then pcall(EnsureHudOverlay) end
+                    if RefreshAllMapMarkersPanels then pcall(RefreshAllMapMarkersPanels) end
+                end)
+                if Core.IsValidObj(delBox) then
+                    ActiveWpButtons[#ActiveWpButtons + 1] = delBtn
+                    local dSlot = topRow:AddChildToHorizontalBox(delBox)
+                    if Core.IsValidObj(dSlot) then pcall(function() dSlot:SetVerticalAlignment(2) end) end
+                end
+            end
+            rootV:AddChildToVerticalBox(topRow)
         end
-        rootV:AddChildToVerticalBox(topRow)
-    end
 
-    local nameInput = Core.CreateUserWidget(PATHS.WBPTextInputClass, win, pc)
-    if Core.IsValidObj(nameInput) then
-        Core.RegisterTextInput(nameInput, win)
-        local defaultName = existingWp and existingWp.name or string.format("Waypoint %d", State.nextWpId)
-        pcall(function()
-            if Core.IsValidObj(nameInput.EditableTextBox_80) then
-                nameInput.EditableTextBox_80:SetText(Core.MakeText(defaultName))
+        nameInput = Core.CreateUserWidget(PATHS.WBPTextInputClass, win, pc)
+        if Core.IsValidObj(nameInput) then
+            Core.RegisterTextInput(nameInput, win)
+            local defaultName = existingWp and existingWp.name or string.format("Waypoint %d", State.nextWpId)
+            pcall(function()
+                if Core.IsValidObj(nameInput.EditableTextBox_80) then
+                    nameInput.EditableTextBox_80:SetText(Core.MakeText(defaultName))
+                end
+            end)
+            local slot = rootV:AddChildToVerticalBox(nameInput)
+            if Core.IsValidObj(slot) then
+                pcall(function() slot:SetPadding({ Left = 0.0, Top = 4.0, Right = 0.0, Bottom = 10.0 }) end)
             end
-        end)
-        local slot = rootV:AddChildToVerticalBox(nameInput)
-        if Core.IsValidObj(slot) then
-            pcall(function() slot:SetPadding({ Left = 0.0, Top = 4.0, Right = 0.0, Bottom = 10.0 }) end)
         end
     end
 
@@ -1051,21 +1287,38 @@ local function OpenWaypointDialog(existingWp)
     if Core.IsValidObj(palGrid) then
         local pSlot = rootV:AddChildToVerticalBox(palGrid)
         if Core.IsValidObj(pSlot) then
-            pcall(function()
-                pSlot:SetPadding({ Left = 0.0, Top = 0.0, Right = 0.0, Bottom = 10.0 })
-            end)
+            pcall(function() pSlot:SetPadding({ Left = 0.0, Top = 0.0, Right = 0.0, Bottom = 10.0 }) end)
         end
     end
 
-    -- 3. Coordinates
-    local locLbl = Core.CreateUserWidget(PATHS.WBPTextClass, win, pc)
-    if Core.IsValidObj(locLbl) then
-        pcall(function()
-            locLbl:SetSize(11)
-            locLbl:SetText(Core.MakeText(string.format("Location: %.0f, %.0f, %.0f", wx / 100.0, wy / 100.0, wz / 100.0)))
-        end)
-        local lSlot = rootV:AddChildToVerticalBox(locLbl)
-        if Core.IsValidObj(lSlot) then pcall(function() lSlot:SetPadding({ Left = 0.0, Top = 0.0, Right = 0.0, Bottom = 8.0 }) end) end
+    -- 3. Per-marker Distance & Environment visibility rules (default: Inherit)
+    local distSel = CreateSelectMenu(win, pc, outer, ActiveWpButtons, "Max Distance:", DISTANCE_OPTIONS_MARKER, selDist, function(k)
+        selDist = k
+    end)
+    if Core.IsValidObj(distSel) then
+        local ds = rootV:AddChildToVerticalBox(distSel)
+        if Core.IsValidObj(ds) then pcall(function() ds:SetPadding({ Left = 0.0, Top = 0.0, Right = 0.0, Bottom = 6.0 }) end) end
+    end
+
+    local envSel = CreateSelectMenu(win, pc, outer, ActiveWpButtons, "Environment:", ENVIRONMENT_OPTIONS_MARKER, selEnv, function(k)
+        selEnv = k
+    end)
+    if Core.IsValidObj(envSel) then
+        local es = rootV:AddChildToVerticalBox(envSel)
+        if Core.IsValidObj(es) then pcall(function() es:SetPadding({ Left = 0.0, Top = 0.0, Right = 0.0, Bottom = 8.0 }) end) end
+    end
+
+    -- 4. Coordinates (Custom Waypoints only)
+    if isWaypoint then
+        local locLbl = Core.CreateUserWidget(PATHS.WBPTextClass, win, pc)
+        if Core.IsValidObj(locLbl) then
+            pcall(function()
+                locLbl:SetSize(11)
+                locLbl:SetText(Core.MakeText(string.format("Location: %.0f, %.0f, %.0f", wx / 100.0, wy / 100.0, wz / 100.0)))
+            end)
+            local lSlot = rootV:AddChildToVerticalBox(locLbl)
+            if Core.IsValidObj(lSlot) then pcall(function() lSlot:SetPadding({ Left = 0.0, Top = 0.0, Right = 0.0, Bottom = 8.0 }) end) end
+        end
     end
 
     -- Push bottom action row to the bottom of the dialog window
@@ -1075,10 +1328,9 @@ local function OpenWaypointDialog(existingWp)
         if Core.IsValidObj(vs) then pcall(function() vs:SetSize({ SizeRule = 1, Value = 1.0 }) end) end
     end
 
-    -- 4. Native chamfered WBP_Button_C action row: Cancel (bottom-left) and Save (bottom-right)
+    -- 5. Native chamfered WBP_Button_C action row: Cancel (bottom-left) and Save (bottom-right)
     local btnRow = Core.CreateRawWidget(PATHS.HorizontalBoxClass, outer)
     if Core.IsValidObj(btnRow) then
-        -- Bottom-left: pure native WBP_Button_C (bgColor = nil so native chamfered button texture renders!)
         local cancelBox, cancelBtn = CreateOverlayButton(win, pc, outer, "Cancel", nil, 104.0, 34.0, function()
             CloseWaypointDialog()
         end)
@@ -1087,44 +1339,58 @@ local function OpenWaypointDialog(existingWp)
             btnRow:AddChildToHorizontalBox(cancelBox)
         end
 
-        -- Horizontal fill spacer pushing Cancel to bottom-left and Save to bottom-right
         local hSpacer = Core.CreateRawWidget(PATHS.SpacerClass, outer)
         if Core.IsValidObj(hSpacer) then
             local hs = btnRow:AddChildToHorizontalBox(hSpacer)
             if Core.IsValidObj(hs) then pcall(function() hs:SetSize({ SizeRule = 1, Value = 1.0 }) end) end
         end
 
-        -- Bottom-right: pure native WBP_Button_C
         local saveBox, saveBtn = CreateOverlayButton(win, pc, outer, "Save", nil, 104.0, 34.0, function()
-            local wpName = ""
-            pcall(function()
-                if Core.IsValidObj(nameInput) and Core.IsValidObj(nameInput.EditableTextBox_80) then
-                    wpName = SafeStr(nameInput.EditableTextBox_80:GetText())
-                end
-            end)
-            wpName = NormalizeKey(wpName)
-            if wpName == "" then wpName = "Waypoint " .. tostring(State.nextWpId) end
+            if isWaypoint then
+                local wpName = ""
+                pcall(function()
+                    if Core.IsValidObj(nameInput) and Core.IsValidObj(nameInput.EditableTextBox_80) then
+                        wpName = SafeStr(nameInput.EditableTextBox_80:GetText())
+                    end
+                end)
+                wpName = NormalizeKey(wpName)
+                if wpName == "" then wpName = "Waypoint " .. tostring(State.nextWpId) end
 
-            if existingWp then
-                existingWp.name = wpName
-                existingWp.color = { R = selectedColor.R, G = selectedColor.G, B = selectedColor.B }
+                if existingWp then
+                    existingWp.name = wpName
+                    existingWp.color = { R = selectedColor.R, G = selectedColor.G, B = selectedColor.B }
+                    existingWp.distance = selDist
+                    existingWp.environment = selEnv
+                else
+                    State.waypoints[#State.waypoints + 1] = {
+                        id          = State.nextWpId,
+                        name        = wpName,
+                        x           = wx,
+                        y           = wy,
+                        z           = wz,
+                        color       = { R = selectedColor.R, G = selectedColor.G, B = selectedColor.B },
+                        enabled     = true,
+                        distance    = selDist,
+                        environment = selEnv,
+                    }
+                    State.nextWpId = State.nextWpId + 1
+                end
+                SaveStateToDisk()
+                Core.Log(string.format("[BetterMapMarkers] Saved waypoint '%s' (total=%d)", wpName, #State.waypoints))
+                CloseWaypointDialog()
+                if RefreshAllMapMarkersPanels then pcall(RefreshAllMapMarkersPanels) end
+                if EnsureHudOverlay then pcall(EnsureHudOverlay) end
+                if EvaluateAllMarkerRulesNow then pcall(EvaluateAllMarkerRulesNow) end
             else
-                State.waypoints[#State.waypoints + 1] = {
-                    id      = State.nextWpId,
-                    name    = wpName,
-                    x       = wx,
-                    y       = wy,
-                    z       = wz,
-                    color   = { R = selectedColor.R, G = selectedColor.G, B = selectedColor.B },
-                    enabled = true,
-                }
-                State.nextWpId = State.nextWpId + 1
+                State.colors[markerKey] = { R = selectedColor.R, G = selectedColor.G, B = selectedColor.B }
+                SetMarkerRuleOverride(markerKey, selDist, selEnv)
+                SaveStateToDisk()
+                CloseWaypointDialog()
+                if opts and type(opts.onSaved) == "function" then pcall(opts.onSaved, selectedColor) end
+                if RefreshAllBuiltinHudMarkers then pcall(RefreshAllBuiltinHudMarkers) end
+                if EnsureHudOverlay then pcall(EnsureHudOverlay) end
+                if EvaluateAllMarkerRulesNow then pcall(EvaluateAllMarkerRulesNow) end
             end
-            SaveStateToDisk()
-            Core.Log(string.format("[BetterMapMarkers] Saved waypoint '%s' (total=%d)", wpName, #State.waypoints))
-            CloseWaypointDialog()
-            if RefreshAllMapMarkersPanels then pcall(RefreshAllMapMarkersPanels) end
-            if EnsureHudOverlay then pcall(EnsureHudOverlay) end
         end)
         if Core.IsValidObj(saveBox) then
             ActiveWpButtons[#ActiveWpButtons + 1] = saveBtn
@@ -1135,6 +1401,20 @@ local function OpenWaypointDialog(existingWp)
     end
 
     SetCursorMode(pc, win, true)
+end
+
+local function OpenWaypointDialog(existingWp)
+    OpenUnifiedMarkerDialog({ isWaypoint = true, waypoint = existingWp })
+end
+
+local function OpenMarkerEditDialog(markerKey, titleStr, curCol, onSaved)
+    OpenUnifiedMarkerDialog({
+        isWaypoint   = false,
+        markerKey    = markerKey,
+        markerTitle  = titleStr,
+        initialColor = curCol,
+        onSaved      = onSaved,
+    })
 end
 
 --------------------------------------------------------------------------------
@@ -2382,23 +2662,21 @@ local function EnhanceMapObjectEntry(entry, pc, isPlayerRow)
         end
     end
 
-    -- (a) Inject bordered native palette icon button (T_UI_ColourPallete) right next to the checkbox
-    local palTex = GetPaletteIconTexture()
+    -- (a) Inject bordered native Edit icon button (T_UI_Edit, tinted to marker colour) right next to the checkbox
+    local editTex = GetEditIconTexture()
     local swBox, swBtn, swImg = nil, nil, nil
-    local onPickClick = function()
-        OpenPalettePopup("Colour: " .. titleStr, function(rgb)
-            SetMarkerColor(mKey, rgb)
+    local onEditClick = function()
+        local liveCol = GetMarkerColor(mKey, isPlayerRow and DEFAULT_PLAYER_COLOR or DEFAULT_COLOR)
+        OpenMarkerEditDialog(mKey, titleStr, liveCol, function(rgb)
             UpdateAllSwatchesForKey(mKey, rgb)
-            if RefreshAllBuiltinHudMarkers then pcall(RefreshAllBuiltinHudMarkers) end
-            if EnsureHudOverlay then pcall(EnsureHudOverlay) end
         end)
     end
-    if Core.IsValidObj(palTex) then
-        swBox, swBtn, swImg = CreateNativeIconButton(entry, pc, outer, palTex, curCol, 32.0, onPickClick)
+    if Core.IsValidObj(editTex) then
+        swBox, swBtn, swImg = CreateNativeIconButton(entry, pc, outer, editTex, curCol, 32.0, onEditClick)
     end
     if not Core.IsValidObj(swBox) then
         local swFill
-        swBox, swBtn, swFill = CreateOverlayButton(entry, pc, outer, nil, MakeLinearColor(curCol, 1.0), 22.0, 22.0, onPickClick)
+        swBox, swBtn, swFill = CreateOverlayButton(entry, pc, outer, nil, MakeLinearColor(curCol, 1.0), 22.0, 22.0, onEditClick)
         if Core.IsValidObj(swBox) then
             local s = rowHBox:AddChildToHorizontalBox(swBox)
             if Core.IsValidObj(s) then
@@ -2415,12 +2693,112 @@ local function EnhanceMapObjectEntry(entry, pc, isPlayerRow)
     end
 end
 
+local HeaderGearInjected = {} -- poiAddr -> gearBtn
+
+local function InjectMapMarkersGearButton(pc)
+    local gearTex = GetGearIconTexture()
+    if not Core.IsValidObj(gearTex) then return end
+    local okP, poiList = pcall(FindAllOf, "WBP_MapPOIList_C")
+    if not (okP and poiList) then return end
+    for _, poi in ipairs(poiList) do
+        if Core.IsValidObj(poi) then
+            local pAddr = poi:GetAddress()
+            if not (HeaderGearInjected[pAddr] and Core.IsValidObj(HeaderGearInjected[pAddr])) then
+                -- Locate the "Map Markers" title text inside WBP_MapPOIList_C to place the gear icon at the top-right of its orange header bar
+                local titleWidget = nil
+                local visited = {}
+                local function findHeaderTitle(w, depth)
+                    if titleWidget or depth > 10 or not Core.IsValidObj(w) then return end
+                    local a = w:GetAddress()
+                    if visited[a] then return end
+                    visited[a] = true
+                    local txt = ExtractTextFromWBPText(w)
+                    if txt:lower() == "map markers" then
+                        titleWidget = w
+                        return
+                    end
+                    if Core.IsValidObj(w.WidgetTree) and Core.IsValidObj(w.WidgetTree.RootWidget) then
+                        findHeaderTitle(w.WidgetTree.RootWidget, depth + 1)
+                    end
+                    if w.GetRootWidget then
+                        local okR, rw = pcall(function() return w:GetRootWidget() end)
+                        if okR and Core.IsValidObj(rw) then findHeaderTitle(rw, depth + 1) end
+                    end
+                    if w.GetChildrenCount and w.GetChildAt then
+                        local okN, n = pcall(function() return tonumber(w:GetChildrenCount()) or 0 end)
+                        if okN and n > 0 then
+                            for i = 0, math.min(n, 32) - 1 do
+                                local okC, child = pcall(function() return w:GetChildAt(i) end)
+                                if okC and Core.IsValidObj(child) then findHeaderTitle(child, depth + 1) end
+                            end
+                        end
+                    end
+                end
+                pcall(findHeaderTitle, poi, 0)
+
+                if Core.IsValidObj(titleWidget) and titleWidget.GetParent then
+                    pcall(function()
+                        local parent = titleWidget:GetParent()
+                        if not Core.IsValidObj(parent) then return end
+                        local pCls = SafeStr(parent:GetClass():GetFName())
+                        local outer = Core.GetWidgetOuter(poi)
+                        local gearBox, gearBtn = CreateNativeIconButton(poi, pc, outer, gearTex, BORDER_WHITE, 24.0, function()
+                            OpenMarkerSettingsDialog()
+                        end)
+                        if not Core.IsValidObj(gearBox) then return end
+
+                        if pCls == "HorizontalBox" and parent.AddChildToHorizontalBox then
+                            if Core.IsValidObj(titleWidget.Slot) and titleWidget.Slot.SetSize then
+                                pcall(function() titleWidget.Slot:SetSize({ SizeRule = 1, Value = 1.0 }) end)
+                            end
+                            local gs = parent:AddChildToHorizontalBox(gearBox)
+                            if Core.IsValidObj(gs) then
+                                pcall(function() gs:SetVerticalAlignment(2); gs:SetPadding({ Left = 4.0, Top = 0.0, Right = 6.0, Bottom = 0.0 }) end)
+                            end
+                            HeaderGearInjected[pAddr] = gearBtn
+                        elseif pCls == "Overlay" and parent.AddChildToOverlay then
+                            local gs = parent:AddChildToOverlay(gearBox)
+                            if Core.IsValidObj(gs) then
+                                pcall(function() gs:SetHorizontalAlignment(3); gs:SetVerticalAlignment(2); gs:SetPadding({ Left = 0.0, Top = 0.0, Right = 6.0, Bottom = 0.0 }) end)
+                            end
+                            HeaderGearInjected[pAddr] = gearBtn
+                        elseif pCls == "CanvasPanel" and parent.AddChildToCanvas then
+                            local gs = parent:AddChildToCanvas(gearBox)
+                            if Core.IsValidObj(gs) then
+                                pcall(function()
+                                    gs:SetAnchors({ Minimum = { X = 1.0, Y = 0.5 }, Maximum = { X = 1.0, Y = 0.5 } })
+                                    gs:SetAlignment({ X = 1.0, Y = 0.5 })
+                                    gs:SetPosition({ X = -6.0, Y = 0.0 })
+                                    gs:SetAutoSize(true)
+                                end)
+                            end
+                            HeaderGearInjected[pAddr] = gearBtn
+                        elseif pCls == "Border" and parent.AddChild then
+                            local hBox = Core.CreateRawWidget(PATHS.HorizontalBoxClass, outer)
+                            if Core.IsValidObj(hBox) then
+                                titleWidget:RemoveFromParent()
+                                local ts = hBox:AddChildToHorizontalBox(titleWidget)
+                                if Core.IsValidObj(ts) then pcall(function() ts:SetSize({ SizeRule = 1, Value = 1.0 }); ts:SetVerticalAlignment(2) end) end
+                                local gs = hBox:AddChildToHorizontalBox(gearBox)
+                                if Core.IsValidObj(gs) then pcall(function() gs:SetVerticalAlignment(2); gs:SetPadding({ Left = 4.0, Top = 0.0, Right = 4.0, Bottom = 0.0 }) end) end
+                                parent:AddChild(hBox)
+                                HeaderGearInjected[pAddr] = gearBtn
+                            end
+                        end
+                    end)
+                end
+            end
+        end
+    end
+end
+
 local function EnhanceMapMarkersPanel(panel)
     if not Core.IsValidObj(panel) then return end
     -- Ensure WBP_MapObjectEntry_C RowClick & Delete hooks are registered now that the World Map is loaded!
     if Feature and Feature.RegisterHooks then pcall(Feature.RegisterHooks) end
     local pc = Core.GetLocalPlayerController()
     if not Core.IsValidObj(pc) then return end
+    pcall(InjectMapMarkersGearButton, pc)
     local container = panel.Container
     if not Core.IsValidObj(container) then return end
 
@@ -2564,7 +2942,7 @@ local function EnhanceMapMarkersPanel(panel)
                 end)
                 if Core.IsValidObj(rowHBox) then
                     local eOuter = Core.GetWidgetOuter(entry)
-                    -- Move DeleteButton to the far right so row order is [Checkbox] [Edit] [Trash], matching [Checkbox] [Palette] on other rows!
+                    -- Match Vanilla User row order: [Checkbox] [Trash] [Edit] so colored Edit is ALWAYS the rightmost column!
                     local delBtn = entry.DeleteButton
                     local delMoved = false
                     if Core.IsValidObj(delBtn) and delBtn.RemoveFromParent then
@@ -2591,7 +2969,15 @@ local function EnhanceMapMarkersPanel(panel)
                         end
                     end
 
-                    -- 2. Bordered native Edit (pencil) icon button
+                    -- 2. Native Delete (trash) button between Checkbox and Edit (matching Vanilla User rows!)
+                    if delMoved and Core.IsValidObj(delBtn) then
+                        local ds = rowHBox:AddChildToHorizontalBox(delBtn)
+                        if Core.IsValidObj(ds) then
+                            pcall(function() ds:SetPadding({ Left = 2.0, Top = 2.0, Right = 2.0, Bottom = 2.0 }); ds:SetVerticalAlignment(2) end)
+                        end
+                    end
+
+                    -- 3. Bordered native Edit (pencil) icon button on the far right (matching all other rows!)
                     local editTex = GetEditIconTexture()
                     local editBox, editBtn = nil, nil
                     local onEditClick = function() OpenWaypointDialog(wp) end
@@ -2606,14 +2992,6 @@ local function EnhanceMapMarkersPanel(panel)
                         local es = rowHBox:AddChildToHorizontalBox(editBox)
                         if Core.IsValidObj(es) then
                             pcall(function() es:SetPadding({ Left = 4.0, Top = 2.0, Right = 4.0, Bottom = 2.0 }); es:SetVerticalAlignment(2) end)
-                        end
-                    end
-
-                    -- 3. Native Delete (trash) button on the far right (NO border!)
-                    if delMoved and Core.IsValidObj(delBtn) then
-                        local ds = rowHBox:AddChildToHorizontalBox(delBtn)
-                        if Core.IsValidObj(ds) then
-                            pcall(function() ds:SetPadding({ Left = 2.0, Top = 2.0, Right = 2.0, Bottom = 2.0 }); ds:SetVerticalAlignment(2) end)
                         end
                     end
                 end
@@ -2650,7 +3028,9 @@ function Feature.Init()
     })
     if Key and Key.ESCAPE then
         RegisterKeyBind(Key.ESCAPE, function()
-            if Core.IsValidObj(ActivePaletteWin) then
+            if Core.IsValidObj(ActiveSettingsWin) then
+                ExecuteInGameThread(CloseMarkerSettingsDialog)
+            elseif Core.IsValidObj(ActivePaletteWin) then
                 ExecuteInGameThread(ClosePalettePopup)
             elseif Core.IsValidObj(ActiveWpWin) then
                 ExecuteInGameThread(CloseWaypointDialog)
@@ -2668,7 +3048,9 @@ function Feature.RegisterHooks()
             local w = Context:get()
             if not Core.IsValidObj(w) then return end
             local wAddr = w:GetAddress()
-            if Core.IsValidObj(ActivePaletteWin) and wAddr == ActivePaletteWin:GetAddress() then
+            if Core.IsValidObj(ActiveSettingsWin) and wAddr == ActiveSettingsWin:GetAddress() then
+                ExecuteInGameThreadWithDelay(10, CloseMarkerSettingsDialog)
+            elseif Core.IsValidObj(ActivePaletteWin) and wAddr == ActivePaletteWin:GetAddress() then
                 ExecuteInGameThreadWithDelay(10, ClosePalettePopup)
             elseif Core.IsValidObj(ActiveWpWin) and wAddr == ActiveWpWin:GetAddress() then
                 ExecuteInGameThreadWithDelay(10, CloseWaypointDialog)
@@ -2888,11 +3270,13 @@ function Feature.RegisterHooks()
 end
 
 function Feature.OnMapLoad()
+    CloseMarkerSettingsDialog()
     ClosePalettePopup()
     CloseWaypointDialog()
     DestroyHudOverlay()
     TrackedMapPanels = {}
     EnhancedEntries = {}
+    HeaderGearInjected = {}
     TrackedHudMarkers = {}
     TrackedDistanceTexts = {}
     HoverBorderByButton = {}
