@@ -961,14 +961,84 @@ local function IsWorldMapOpen()
     return open
 end
 
--- Native-styled collapsible select menu (chamfered WBP_Button_C header + inline dropdown list)
-local function CreateSelectMenu(parentWin, pc, outer, btnRegistry, labelStr, options, initialKey, onChanged)
-    local wrapper = Core.CreateRawWidget(PATHS.VerticalBoxClass, outer)
-    local row = Core.CreateRawWidget(PATHS.HorizontalBoxClass, outer)
-    if not (Core.IsValidObj(wrapper) and Core.IsValidObj(row)) then return nil end
+local function FindChildComboBox(widget, depth)
+    if (depth or 0) > 6 or not Core.IsValidObj(widget) then return nil end
+    local clsName = ""
+    pcall(function() clsName = SafeStr(widget:GetClass():GetFName()) end)
+    if clsName == "ComboBoxString" then return widget end
+    local found = nil
+    pcall(function()
+        if Core.IsValidObj(widget.WidgetTree) and Core.IsValidObj(widget.WidgetTree.RootWidget) then
+            found = FindChildComboBox(widget.WidgetTree.RootWidget, (depth or 0) + 1)
+        end
+        if not found and widget.GetRootWidget then
+            local rw = widget:GetRootWidget()
+            if Core.IsValidObj(rw) and rw:GetAddress() ~= widget:GetAddress() then
+                found = FindChildComboBox(rw, (depth or 0) + 1)
+            end
+        end
+        if not found and widget.GetChildrenCount and widget.GetChildAt then
+            local n = tonumber(widget:GetChildrenCount()) or 0
+            for i = 0, math.min(n, 24) - 1 do
+                local ch = widget:GetChildAt(i)
+                if Core.IsValidObj(ch) then
+                    found = FindChildComboBox(ch, (depth or 0) + 1)
+                    if found then break end
+                end
+            end
+        end
+    end)
+    return found
+end
 
-    local curKey = initialKey
-    local isOpen = false
+local function PopulateComboBox(cb, options, initialKey)
+    if not Core.IsValidObj(cb) then return false end
+    local ok = pcall(function()
+        if cb.ClearOptions then cb:ClearOptions() end
+        for _, opt in ipairs(options) do
+            cb:AddOption(opt.label)
+        end
+        local initLabel = GetOptionLabel(options, initialKey)
+        if cb.SetSelectedOption then
+            cb:SetSelectedOption(initLabel)
+        elseif cb.SetSelectedIndex then
+            for i, opt in ipairs(options) do
+                if opt.key == initialKey then
+                    cb:SetSelectedIndex(i - 1)
+                    break
+                end
+            end
+        end
+    end)
+    return ok
+end
+
+local function ReadComboBoxKey(cb, options, fallbackKey)
+    if not Core.IsValidObj(cb) then return fallbackKey end
+    local selLabel = nil
+    local selIdx = nil
+    pcall(function()
+        if cb.GetSelectedOption then selLabel = SafeStr(cb:GetSelectedOption()) end
+        if (not selLabel or selLabel == "") and cb.GetSelectedIndex then
+            selIdx = tonumber(cb:GetSelectedIndex())
+        end
+    end)
+    if selLabel and selLabel ~= "" then
+        for _, opt in ipairs(options) do
+            if opt.label == selLabel then return opt.key end
+        end
+    end
+    if selIdx and selIdx >= 0 and options[selIdx + 1] then
+        return options[selIdx + 1].key
+    end
+    return fallbackKey
+end
+
+-- Native select menu row using Main Sequence's WBP_Dropdown_C (or native UMG ComboBoxString fallback).
+-- Returns (rowWidget, getSelectedKeyFn).
+local function CreateNativeSelectMenu(parentWin, pc, outer, labelStr, options, initialKey)
+    local row = Core.CreateRawWidget(PATHS.HorizontalBoxClass, outer)
+    if not Core.IsValidObj(row) then return nil, function() return initialKey end end
 
     local lbl = Core.CreateUserWidget(PATHS.WBPTextClass, parentWin, pc)
     if Core.IsValidObj(lbl) then
@@ -983,60 +1053,102 @@ local function CreateSelectMenu(parentWin, pc, outer, btnRegistry, labelStr, opt
         end
     end
 
-    local listBorder = Core.CreateRawWidget(PATHS.BorderClass, outer)
-    local listBox = Core.CreateRawWidget(PATHS.VerticalBoxClass, outer)
-    local hdrTxtWidget = nil
-
-    local function setOpen(open)
-        isOpen = open
-        if Core.IsValidObj(listBorder) then
-            pcall(function() listBorder:SetVisibility(open and 0 or 1) end)
-        end
-        if Core.IsValidObj(hdrTxtWidget) then
-            local curLabel = GetOptionLabel(options, curKey)
-            pcall(function() hdrTxtWidget:SetText(Core.MakeText(curLabel .. (open and "  ▲" or "  ▼"))) end)
-        end
-    end
-
-    local hdrBox, hdrBtn, _, hTxt = CreateOverlayButton(parentWin, pc, outer, GetOptionLabel(options, curKey) .. "  ▼", nil, 180.0, 28.0, function()
-        setOpen(not isOpen)
-    end)
-    hdrTxtWidget = hTxt
-    if Core.IsValidObj(hdrBox) then
-        if btnRegistry then btnRegistry[#btnRegistry + 1] = hdrBtn end
-        row:AddChildToHorizontalBox(hdrBox)
-    end
-    wrapper:AddChildToVerticalBox(row)
-
-    if Core.IsValidObj(listBorder) and Core.IsValidObj(listBox) then
+    local selBox = Core.CreateRawWidget(PATHS.SizeBoxClass, outer)
+    if Core.IsValidObj(selBox) then
         pcall(function()
-            listBorder:SetBrushColor({ R = 0.06, G = 0.07, B = 0.09, A = 0.96 })
-            listBorder:SetPadding({ Left = 4.0, Top = 4.0, Right = 4.0, Bottom = 4.0 })
-            listBorder:SetVisibility(1) -- Collapsed initially
-            listBorder:AddChild(listBox)
+            selBox:SetWidthOverride(196.0)
+            selBox:SetHeightOverride(32.0)
         end)
-        for _, opt in ipairs(options) do
-            local optKey, optLabel = opt.key, opt.label
-            local optBox, optBtn = CreateOverlayButton(parentWin, pc, outer, optLabel, nil, 172.0, 24.0, function()
-                curKey = optKey
-                setOpen(false)
-                if type(onChanged) == "function" then onChanged(optKey) end
-            end)
-            if Core.IsValidObj(optBox) then
-                if btnRegistry then btnRegistry[#btnRegistry + 1] = optBtn end
-                local oSlot = listBox:AddChildToVerticalBox(optBox)
-                if Core.IsValidObj(oSlot) then
-                    pcall(function() oSlot:SetPadding({ Left = 0.0, Top = 1.0, Right = 0.0, Bottom = 1.0 }); oSlot:SetHorizontalAlignment(3) end)
-                end
+    end
+
+    local activeCtrl = nil
+    local ctrlWidget = nil
+
+    -- 1. Try Main Sequence's native WBP_Dropdown_C first
+    local dd = Core.CreateUserWidget(PATHS.WBPDropdownClass, parentWin, pc)
+    if Core.IsValidObj(dd) then
+        pcall(function() DumpClassSchemaOnce("WBP_Dropdown_C", dd:GetClass()) end)
+        local innerCb = FindChildComboBox(dd, 0)
+        if Core.IsValidObj(innerCb) and PopulateComboBox(innerCb, options, initialKey) then
+            activeCtrl = innerCb
+            ctrlWidget = dd
+        elseif dd.AddOption and (dd.SetSelectedOption or dd.SetSelectedIndex) and (dd.GetSelectedOption or dd.GetSelectedIndex) then
+            if PopulateComboBox(dd, options, initialKey) then
+                activeCtrl = dd
+                ctrlWidget = dd
             end
         end
-        local bSlot = wrapper:AddChildToVerticalBox(listBorder)
-        if Core.IsValidObj(bSlot) then
-            pcall(function() bSlot:SetHorizontalAlignment(3); bSlot:SetPadding({ Left = 0.0, Top = 2.0, Right = 0.0, Bottom = 4.0 }) end)
+    end
+
+    -- 2. Native UMG ComboBoxString fallback (floating Slate popup, dark themed, zero layout push)
+    if not Core.IsValidObj(ctrlWidget) then
+        local cb = Core.CreateRawWidget(PATHS.ComboBoxStringClass, outer)
+        if Core.IsValidObj(cb) and PopulateComboBox(cb, options, initialKey) then
+            pcall(function()
+                if cb.Font then cb.Font.Size = 12 end
+                cb.ForegroundColor = { SpecifiedColor = { R = 0.94, G = 0.95, B = 0.98, A = 1.0 }, ColorUseRule = 0 }
+                local ws = cb.WidgetStyle
+                if ws and ws.ComboButtonStyle and ws.ComboButtonStyle.ButtonStyle then
+                    local bs = ws.ComboButtonStyle.ButtonStyle
+                    if bs.Normal and bs.Normal.TintColor then
+                        bs.Normal.TintColor = { SpecifiedColor = { R = 0.16, G = 0.17, B = 0.20, A = 1.0 }, ColorUseRule = 0 }
+                    end
+                    if bs.Hovered and bs.Hovered.TintColor then
+                        bs.Hovered.TintColor = { SpecifiedColor = { R = 0.88, G = 0.45, B = 0.02, A = 1.0 }, ColorUseRule = 0 }
+                    end
+                    if bs.Pressed and bs.Pressed.TintColor then
+                        bs.Pressed.TintColor = { SpecifiedColor = { R = 0.72, G = 0.36, B = 0.02, A = 1.0 }, ColorUseRule = 0 }
+                    end
+                end
+            end)
+            activeCtrl = cb
+            ctrlWidget = cb
         end
     end
 
-    return wrapper
+    if Core.IsValidObj(selBox) and Core.IsValidObj(ctrlWidget) then
+        pcall(function() selBox:AddChild(ctrlWidget) end)
+        local rSlot = row:AddChildToHorizontalBox(selBox)
+        if Core.IsValidObj(rSlot) then
+            pcall(function() rSlot:SetVerticalAlignment(2) end)
+        end
+    end
+
+    local function getSelectedKey()
+        return ReadComboBoxKey(activeCtrl, options, initialKey)
+    end
+    return row, getSelectedKey
+end
+
+-- Labeled native checkbox row for settings & marker edit dialogs
+local function CreateLabeledCheckboxRow(parentWin, pc, outer, btnRegistry, labelStr, getCheckedFn, onToggle)
+    local row = Core.CreateRawWidget(PATHS.HorizontalBoxClass, outer)
+    if not Core.IsValidObj(row) then return nil end
+
+    local lbl = Core.CreateUserWidget(PATHS.WBPTextClass, parentWin, pc)
+    if Core.IsValidObj(lbl) then
+        pcall(function() lbl:SetSize(13); lbl:SetText(Core.MakeText(labelStr)) end)
+        local lSlot = row:AddChildToHorizontalBox(lbl)
+        if Core.IsValidObj(lSlot) then
+            pcall(function()
+                lSlot:SetSize({ SizeRule = 1, Value = 1.0 })
+                lSlot:SetVerticalAlignment(2)
+                lSlot:SetPadding({ Left = 0.0, Top = 2.0, Right = 8.0, Bottom = 2.0 })
+            end)
+        end
+    end
+
+    local chkBox, chkBtn = CreateNativeCheckboxButton(parentWin, pc, outer, getCheckedFn, onToggle)
+    if Core.IsValidObj(chkBox) then
+        if btnRegistry and Core.IsValidObj(chkBtn) then
+            btnRegistry[#btnRegistry + 1] = chkBtn
+        end
+        local cSlot = row:AddChildToHorizontalBox(chkBox)
+        if Core.IsValidObj(cSlot) then
+            pcall(function() cSlot:SetVerticalAlignment(2) end)
+        end
+    end
+    return row
 end
 
 local function CloseMarkerSettingsDialog()
@@ -1129,23 +1241,29 @@ local function OpenMarkerSettingsDialog()
         if Core.IsValidObj(ds) then pcall(function() ds:SetPadding({ Left = 0.0, Top = 0.0, Right = 0.0, Bottom = 10.0 }) end) end
     end
 
-    local selDist = State.defaultDistance or "any"
-    local selEnv  = State.defaultEnvironment or "everywhere"
+    local selDist     = State.defaultDistance or "any"
+    local selEnv      = State.defaultEnvironment or "everywhere"
+    local selShipOnly = (State.defaultShipOnly == true)
 
-    local distSel = CreateSelectMenu(win, pc, outer, ActiveSettingsButtons, "Max Distance:", DISTANCE_OPTIONS_GLOBAL, selDist, function(k)
-        selDist = k
-    end)
+    local distSel, getDistKey = CreateNativeSelectMenu(win, pc, outer, "Max Distance:", DISTANCE_OPTIONS_GLOBAL, selDist)
     if Core.IsValidObj(distSel) then
         local ds = rootV:AddChildToVerticalBox(distSel)
         if Core.IsValidObj(ds) then pcall(function() ds:SetPadding({ Left = 0.0, Top = 0.0, Right = 0.0, Bottom = 8.0 }) end) end
     end
 
-    local envSel = CreateSelectMenu(win, pc, outer, ActiveSettingsButtons, "Environment:", ENVIRONMENT_OPTIONS_GLOBAL, selEnv, function(k)
-        selEnv = k
-    end)
+    local envSel, getEnvKey = CreateNativeSelectMenu(win, pc, outer, "Environment:", ENVIRONMENT_OPTIONS_GLOBAL, selEnv)
     if Core.IsValidObj(envSel) then
         local es = rootV:AddChildToVerticalBox(envSel)
         if Core.IsValidObj(es) then pcall(function() es:SetPadding({ Left = 0.0, Top = 0.0, Right = 0.0, Bottom = 8.0 }) end) end
+    end
+
+    local shipRow = CreateLabeledCheckboxRow(win, pc, outer, ActiveSettingsButtons, "Only show while flying ships",
+        function() return selShipOnly end,
+        function() selShipOnly = not selShipOnly end
+    )
+    if Core.IsValidObj(shipRow) then
+        local ss = rootV:AddChildToVerticalBox(shipRow)
+        if Core.IsValidObj(ss) then pcall(function() ss:SetPadding({ Left = 0.0, Top = 2.0, Right = 0.0, Bottom = 8.0 }) end) end
     end
 
     local vSpacer = Core.CreateRawWidget(PATHS.SpacerClass, outer)
@@ -1171,8 +1289,9 @@ local function OpenMarkerSettingsDialog()
         end
 
         local saveBox, saveBtn = CreateOverlayButton(win, pc, outer, "Save", nil, 104.0, 34.0, function()
-            State.defaultDistance = selDist
-            State.defaultEnvironment = selEnv
+            State.defaultDistance    = getDistKey()
+            State.defaultEnvironment = getEnvKey()
+            State.defaultShipOnly    = (selShipOnly == true)
             SaveStateToDisk()
             CloseMarkerSettingsDialog()
             if EvaluateAllMarkerRulesNow then pcall(EvaluateAllMarkerRulesNow) end
@@ -1208,9 +1327,11 @@ local function OpenUnifiedMarkerDialog(opts)
 
     -- Place new waypoints at the camera's exact position (not the player's feet!)
     local wx, wy, wz = 0.0, 0.0, 0.0
+    local wpStationKey = nil
     if isWaypoint then
         if existingWp then
             wx, wy, wz = existingWp.x, existingWp.y, existingWp.z
+            wpStationKey = existingWp.stationKey
         else
             local gotCam = false
             pcall(function()
@@ -1229,21 +1350,31 @@ local function OpenUnifiedMarkerDialog(opts)
                     wx, wy, wz = tonumber(loc.X) or 0.0, tonumber(loc.Y) or 0.0, tonumber(loc.Z) or 0.0
                 end
             end
+            -- Record station identity if created inside a station (enables "Same Station" environment rule)
+            local okSt, inStation, walkFrame, station = pcall(StationData.IsPlayerInStation, pc)
+            if okSt and inStation then
+                wpStationKey = StationData.GetObjectKey(station or walkFrame)
+            end
         end
     end
 
     local markerKey   = opts and opts.markerKey or nil
     local markerTitle = opts and opts.markerTitle or ""
     local selectedColor
-    local selDist, selEnv
+    local selDist, selEnv, initShipOvr
     if isWaypoint then
         selectedColor = existingWp and existingWp.color or { R = DEFAULT_WP_COLOR.R, G = DEFAULT_WP_COLOR.G, B = DEFAULT_WP_COLOR.B }
-        selDist = (existingWp and existingWp.distance) or "inherit"
-        selEnv  = (existingWp and existingWp.environment) or "inherit"
+        selDist     = (existingWp and existingWp.distance) or "inherit"
+        selEnv      = (existingWp and existingWp.environment) or "inherit"
+        initShipOvr = existingWp and existingWp.shipOnly or nil
     else
         selectedColor = (opts and opts.initialColor) or GetMarkerColor(markerKey, DEFAULT_COLOR)
-        selDist, selEnv = GetMarkerRuleOverride(markerKey)
+        selDist, selEnv, initShipOvr = GetMarkerRuleOverride(markerKey)
     end
+    local selShipOnly = (initShipOvr ~= nil) and (initShipOvr == true) or (State.defaultShipOnly == true)
+    local shipOnlyTouched = false
+    local envOptions = (isWaypoint and type(wpStationKey) == "string" and wpStationKey ~= "")
+        and ENVIRONMENT_OPTIONS_STATION_WP or ENVIRONMENT_OPTIONS_MARKER
 
     local win = Core.CreateUserWidget(PATHS.WindowBaseClass, pc, pc)
     if not Core.IsValidObj(win) then return end
@@ -1354,21 +1485,29 @@ local function OpenUnifiedMarkerDialog(opts)
         end
     end
 
-    -- 3. Per-marker Distance & Environment visibility rules (default: Inherit)
-    local distSel = CreateSelectMenu(win, pc, outer, ActiveWpButtons, "Max Distance:", DISTANCE_OPTIONS_MARKER, selDist, function(k)
-        selDist = k
-    end)
+    -- 3. Per-marker Distance, Environment, and Ship-Only visibility rules
+    local distSel, getDistKey = CreateNativeSelectMenu(win, pc, outer, "Max Distance:", DISTANCE_OPTIONS_MARKER, selDist)
     if Core.IsValidObj(distSel) then
         local ds = rootV:AddChildToVerticalBox(distSel)
         if Core.IsValidObj(ds) then pcall(function() ds:SetPadding({ Left = 0.0, Top = 0.0, Right = 0.0, Bottom = 6.0 }) end) end
     end
 
-    local envSel = CreateSelectMenu(win, pc, outer, ActiveWpButtons, "Environment:", ENVIRONMENT_OPTIONS_MARKER, selEnv, function(k)
-        selEnv = k
-    end)
+    local envSel, getEnvKey = CreateNativeSelectMenu(win, pc, outer, "Environment:", envOptions, selEnv)
     if Core.IsValidObj(envSel) then
         local es = rootV:AddChildToVerticalBox(envSel)
-        if Core.IsValidObj(es) then pcall(function() es:SetPadding({ Left = 0.0, Top = 0.0, Right = 0.0, Bottom = 8.0 }) end) end
+        if Core.IsValidObj(es) then pcall(function() es:SetPadding({ Left = 0.0, Top = 0.0, Right = 0.0, Bottom = 6.0 }) end) end
+    end
+
+    local shipRow = CreateLabeledCheckboxRow(win, pc, outer, ActiveWpButtons, "Only show while flying ships",
+        function() return selShipOnly end,
+        function()
+            selShipOnly = not selShipOnly
+            shipOnlyTouched = true
+        end
+    )
+    if Core.IsValidObj(shipRow) then
+        local ss = rootV:AddChildToVerticalBox(shipRow)
+        if Core.IsValidObj(ss) then pcall(function() ss:SetPadding({ Left = 0.0, Top = 2.0, Right = 0.0, Bottom = 8.0 }) end) end
     end
 
     -- 4. Coordinates (Custom Waypoints only)
@@ -1409,6 +1548,9 @@ local function OpenUnifiedMarkerDialog(opts)
         end
 
         local saveBox, saveBtn = CreateOverlayButton(win, pc, outer, "Save", nil, 104.0, 34.0, function()
+            local finalDist = getDistKey()
+            local finalEnv  = getEnvKey()
+            local finalShip = shipOnlyTouched and (selShipOnly == true) or initShipOvr
             if isWaypoint then
                 local wpName = ""
                 pcall(function()
@@ -1422,8 +1564,9 @@ local function OpenUnifiedMarkerDialog(opts)
                 if existingWp then
                     existingWp.name = wpName
                     existingWp.color = { R = selectedColor.R, G = selectedColor.G, B = selectedColor.B }
-                    existingWp.distance = selDist
-                    existingWp.environment = selEnv
+                    existingWp.distance = finalDist
+                    existingWp.environment = finalEnv
+                    existingWp.shipOnly = finalShip
                 else
                     State.waypoints[#State.waypoints + 1] = {
                         id          = State.nextWpId,
@@ -1433,8 +1576,10 @@ local function OpenUnifiedMarkerDialog(opts)
                         z           = wz,
                         color       = { R = selectedColor.R, G = selectedColor.G, B = selectedColor.B },
                         enabled     = true,
-                        distance    = selDist,
-                        environment = selEnv,
+                        distance    = finalDist,
+                        environment = finalEnv,
+                        shipOnly    = finalShip,
+                        stationKey  = wpStationKey,
                     }
                     State.nextWpId = State.nextWpId + 1
                 end
@@ -1446,7 +1591,7 @@ local function OpenUnifiedMarkerDialog(opts)
                 if EvaluateAllMarkerRulesNow then pcall(EvaluateAllMarkerRulesNow) end
             else
                 State.colors[markerKey] = { R = selectedColor.R, G = selectedColor.G, B = selectedColor.B }
-                SetMarkerRuleOverride(markerKey, selDist, selEnv)
+                SetMarkerRuleOverride(markerKey, finalDist, finalEnv, finalShip)
                 SaveStateToDisk()
                 CloseWaypointDialog()
                 if opts and type(opts.onSaved) == "function" then pcall(opts.onSaved, selectedColor) end
