@@ -614,66 +614,93 @@ local function GetCheckboxTextures()
     return CachedCheckboxEmptyTex, CachedCheckboxHoveredTex, CachedCheckboxSelectedTex
 end
 
-local HOVER_ORANGE = { R = 0.88, G = 0.45, B = 0.02, A = 1.0 }
-local BORDER_WHITE = { R = 1.0,  G = 1.0,  B = 1.0,  A = 1.0 }
+local HOVER_ORANGE      = { R = 0.88, G = 0.45, B = 0.02, A = 1.0 }
+local HOVER_HEADER_BG   = { R = 0.08, G = 0.08, B = 0.10, A = 0.38 }
+local TRANSPARENT_COLOR = { R = 0.0,  G = 0.0,  B = 0.0,  A = 0.0 }
+local BORDER_WHITE      = { R = 1.0,  G = 1.0,  B = 1.0,  A = 1.0 }
 
--- Tracked hover border images by WBP_Button_C address so we can tint border white <-> Main Sequence orange on hover
-local HoverBorderByButton = {} -- btnAddr -> { Btn, FrameImg, IsCheckbox, GetCheckedFn }
+-- Tracked hover visual targets by WBP_Button_C address so we can tint border OR fill background on hover
+local HoverBorderByButton = {} -- btnAddr -> { Btn, FrameImg, BgBorder, HoverBg, IsCheckbox, GetCheckedFn }
 
 local function ApplyBorderHoverState(btnAddr, hovered)
     local info = HoverBorderByButton[btnAddr]
-    if not info or not Core.IsValidObj(info.FrameImg) then return end
+    if not info then return end
     pcall(function()
-        if info.IsCheckbox then
-            local emptyTex, _, selTex = GetCheckboxTextures()
-            local isChecked = info.GetCheckedFn and info.GetCheckedFn() or false
-            local tex = (isChecked and Core.IsValidObj(selTex)) and selTex or emptyTex
-            if Core.IsValidObj(tex) and info.FrameImg.SetBrushFromTexture then
-                info.FrameImg:SetBrushFromTexture(tex, false)
+        if Core.IsValidObj(info.BgBorder) then
+            info.BgBorder:SetBrushColor(hovered and (info.HoverBg or HOVER_ORANGE) or TRANSPARENT_COLOR)
+        elseif Core.IsValidObj(info.FrameImg) then
+            if info.IsCheckbox then
+                local emptyTex, _, selTex = GetCheckboxTextures()
+                local isChecked = info.GetCheckedFn and info.GetCheckedFn() or false
+                local tex = (isChecked and Core.IsValidObj(selTex)) and selTex or emptyTex
+                if Core.IsValidObj(tex) and info.FrameImg.SetBrushFromTexture then
+                    info.FrameImg:SetBrushFromTexture(tex, false)
+                end
+                -- Native checkboxes only tint the border orange on hover (never partial-fill!)
+                info.FrameImg:SetColorAndOpacity(hovered and HOVER_ORANGE or BORDER_WHITE)
+            else
+                info.FrameImg:SetColorAndOpacity(hovered and HOVER_ORANGE or BORDER_WHITE)
             end
-            -- Native checkboxes only tint the border orange on hover (never partial-fill!)
-            info.FrameImg:SetColorAndOpacity(hovered and HOVER_ORANGE or BORDER_WHITE)
-        else
-            info.FrameImg:SetColorAndOpacity(hovered and HOVER_ORANGE or BORDER_WHITE)
         end
     end)
 end
 
--- Creates a clickable button rendering one of Main Sequence's native UI icon textures (T_UI_ColourPallete / T_UI_Edit)
--- inside a crisp square white border matching the exact size & thickness of the native checkbox outline,
--- turning Main Sequence orange when hovered.
-local function CreateNativeIconButton(parentWin, pc, outer, iconTex, tintColor, sizePx, onClick)
+-- Creates a clickable button rendering one of Main Sequence's native UI icon textures.
+-- styleMode:
+--   nil / "bordered"     -> crisp square white border turning orange on hover (e.g. dialog trash button)
+--   "bg_hover"           -> borderless icon with solid orange background highlight on hover (matches native row delete icon)
+--   "header_hover"       -> borderless icon with subtle translucent dark highlight on hover (for orange header bar)
+local function CreateNativeIconButton(parentWin, pc, outer, iconTex, tintColor, sizePx, onClick, styleMode)
     local box = Core.CreateRawWidget(PATHS.SizeBoxClass, outer)
     local ov = Core.CreateRawWidget(PATHS.OverlayClass, outer)
     local btn = Core.CreateUserWidget(PATHS.WBPButtonClass, parentWin, pc)
-    local frameImg = Core.CreateRawWidget(PATHS.ImageClass, outer)
     local img = Core.CreateRawWidget(PATHS.ImageClass, outer)
-    if not (Core.IsValidObj(box) and Core.IsValidObj(ov) and Core.IsValidObj(btn) and Core.IsValidObj(frameImg) and Core.IsValidObj(img)) then
+    if not (Core.IsValidObj(box) and Core.IsValidObj(ov) and Core.IsValidObj(btn) and Core.IsValidObj(img)) then
         return nil, nil, nil
     end
     local sz = sizePx or 32.0
-    local emptyTex = GetCheckboxTextures()
+    local isBgHover = (styleMode == "bg_hover" or styleMode == "header_hover")
+    local hoverBgColor = (styleMode == "header_hover") and HOVER_HEADER_BG or HOVER_ORANGE
+    local iconPad = (styleMode == "header_hover") and 3.0 or 5.0
     pcall(function()
         box:SetWidthOverride(sz)
         box:SetHeightOverride(sz)
-        -- Keep WBP_Button hit-testable while visually transparent so our crisp frame + icon draw cleanly
+        -- Keep WBP_Button hit-testable while visually transparent so our hover highlight + icon draw cleanly
         if btn.SetRenderOpacity then btn:SetRenderOpacity(0.01) end
     end)
     local bSlot = ov:AddChildToOverlay(btn)
     if Core.IsValidObj(bSlot) then
         pcall(function() bSlot:SetHorizontalAlignment(0); bSlot:SetVerticalAlignment(0) end)
     end
-    -- Square white border using the exact same T_UI_Checkbox2_Empty outline texture as native checkboxes
-    pcall(function()
-        frameImg:SetVisibility(3) -- HitTestInvisible
-        if Core.IsValidObj(emptyTex) and frameImg.SetBrushFromTexture then
-            frameImg:SetBrushFromTexture(emptyTex, false)
+    local frameImg, bgBorder = nil, nil
+    if isBgHover then
+        bgBorder = Core.CreateRawWidget(PATHS.BorderClass, outer)
+        if Core.IsValidObj(bgBorder) then
+            pcall(function()
+                bgBorder:SetVisibility(3) -- HitTestInvisible
+                bgBorder:SetBrushColor(TRANSPARENT_COLOR)
+            end)
+            local bgSlot = ov:AddChildToOverlay(bgBorder)
+            if Core.IsValidObj(bgSlot) then
+                pcall(function() bgSlot:SetHorizontalAlignment(0); bgSlot:SetVerticalAlignment(0) end)
+            end
         end
-        frameImg:SetColorAndOpacity(BORDER_WHITE)
-    end)
-    local fSlot = ov:AddChildToOverlay(frameImg)
-    if Core.IsValidObj(fSlot) then
-        pcall(function() fSlot:SetHorizontalAlignment(0); fSlot:SetVerticalAlignment(0) end)
+    else
+        frameImg = Core.CreateRawWidget(PATHS.ImageClass, outer)
+        if Core.IsValidObj(frameImg) then
+            local emptyTex = GetCheckboxTextures()
+            pcall(function()
+                frameImg:SetVisibility(3) -- HitTestInvisible
+                if Core.IsValidObj(emptyTex) and frameImg.SetBrushFromTexture then
+                    frameImg:SetBrushFromTexture(emptyTex, false)
+                end
+                frameImg:SetColorAndOpacity(BORDER_WHITE)
+            end)
+            local fSlot = ov:AddChildToOverlay(frameImg)
+            if Core.IsValidObj(fSlot) then
+                pcall(function() fSlot:SetHorizontalAlignment(0); fSlot:SetVerticalAlignment(0) end)
+            end
+        end
     end
     -- Centered native icon tinted to the marker's color
     pcall(function()
@@ -690,11 +717,17 @@ local function CreateNativeIconButton(parentWin, pc, outer, iconTex, tintColor, 
         pcall(function()
             iSlot:SetHorizontalAlignment(0)
             iSlot:SetVerticalAlignment(0)
-            iSlot:SetPadding({ Left = 5.0, Top = 5.0, Right = 5.0, Bottom = 5.0 })
+            iSlot:SetPadding({ Left = iconPad, Top = iconPad, Right = iconPad, Bottom = iconPad })
         end)
     end
     box:AddChild(ov)
-    HoverBorderByButton[btn:GetAddress()] = { Btn = btn, FrameImg = frameImg, IsCheckbox = false }
+    HoverBorderByButton[btn:GetAddress()] = {
+        Btn        = btn,
+        FrameImg   = frameImg,
+        BgBorder   = bgBorder,
+        HoverBg    = hoverBgColor,
+        IsCheckbox = false,
+    }
     if type(onClick) == "function" then
         Core.RegisterWBPButtonClick(btn, function()
             ExecuteInGameThreadWithDelay(10, onClick)
@@ -2888,7 +2921,7 @@ local function EnhanceMapObjectEntry(entry, pc, isPlayerRow)
         end)
     end
     if Core.IsValidObj(editTex) then
-        swBox, swBtn, swImg = CreateNativeIconButton(entry, pc, outer, editTex, curCol, 32.0, onEditClick)
+        swBox, swBtn, swImg = CreateNativeIconButton(entry, pc, outer, editTex, curCol, 32.0, onEditClick, "bg_hover")
     end
     if not Core.IsValidObj(swBox) then
         local swFill
@@ -2958,9 +2991,9 @@ local function InjectMapMarkersGearButton(pc)
                         if not Core.IsValidObj(parent) then return end
                         local pCls = SafeStr(parent:GetClass():GetFName())
                         local outer = Core.GetWidgetOuter(poi)
-                        local gearBox, gearBtn = CreateNativeIconButton(poi, pc, outer, gearTex, BORDER_WHITE, 24.0, function()
+                        local gearBox, gearBtn = CreateNativeIconButton(poi, pc, outer, gearTex, BORDER_WHITE, 30.0, function()
                             OpenMarkerSettingsDialog()
-                        end)
+                        end, "header_hover")
                         if not Core.IsValidObj(gearBox) then return end
 
                         if pCls == "HorizontalBox" and parent.AddChildToHorizontalBox then
@@ -3193,12 +3226,12 @@ local function EnhanceMapMarkersPanel(panel)
                         end
                     end
 
-                    -- 3. Bordered native Edit (pencil) icon button on the far right (matching all other rows!)
+                    -- 3. Borderless native Edit (pencil) icon button with orange hover highlight on the far right
                     local editTex = GetEditIconTexture()
                     local editBox, editBtn = nil, nil
                     local onEditClick = function() OpenWaypointDialog(wp) end
                     if Core.IsValidObj(editTex) then
-                        editBox, editBtn = CreateNativeIconButton(entry, pc, eOuter, editTex, wp.color or DEFAULT_WP_COLOR, 32.0, onEditClick)
+                        editBox, editBtn = CreateNativeIconButton(entry, pc, eOuter, editTex, wp.color or DEFAULT_WP_COLOR, 32.0, onEditClick, "bg_hover")
                     end
                     if not Core.IsValidObj(editBox) then
                         editBox, editBtn = CreateOverlayButton(entry, pc, eOuter, "E", MakeLinearColor(wp.color or DEFAULT_WP_COLOR, 0.90), 24.0, 24.0, onEditClick)
