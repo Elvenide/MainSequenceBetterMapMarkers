@@ -32,6 +32,7 @@ local PATHS = {
     MarkerDefaultPinClass = "/Game/Blueprints/Widgets/HUDs/WBP_Marker_DefaultPin.WBP_Marker_DefaultPin_C",
     PinnedHUDActorClass   = "/Game/Blueprints/Player/BP_PinnedHUDActor.BP_PinnedHUDActor_C",
     MapPawnClass          = "/Game/Blueprints/Player/Map/BP_MapPawn.BP_MapPawn_C",
+    GearIconTex           = "/Game/Materials/Icons/UI/T_UI_Gear.T_UI_Gear",
     PaletteIconTex        = "/Game/Materials/Icons/UI/T_UI_ColourPallete.T_UI_ColourPallete",
     EditIconTex           = "/Game/Materials/UI_Textures/T_UI_Edit.T_UI_Edit",
     DeleteIconTex         = "/Game/Materials/Icons/UI/T_UI_Delete.T_UI_Delete",
@@ -84,16 +85,77 @@ local PALETTE_SWATCHES = {
 }
 
 --------------------------------------------------------------------------------
--- Per-Save Sidecar Persistence (100% Save-Safe, stores exact RGB colors)
+-- Visibility Rule Presets (Distance & Environment)
+--------------------------------------------------------------------------------
+
+local DISTANCE_OPTIONS_GLOBAL = {
+    { key = "any",   label = "Any Distance", maxCm = nil },
+    { key = "50m",   label = "50 m",         maxCm = 5000.0 },
+    { key = "100m",  label = "100 m",        maxCm = 10000.0 },
+    { key = "250m",  label = "250 m",        maxCm = 25000.0 },
+    { key = "500m",  label = "500 m",        maxCm = 50000.0 },
+    { key = "1km",   label = "1 km",         maxCm = 100000.0 },
+    { key = "2.5km", label = "2.5 km",       maxCm = 250000.0 },
+    { key = "5km",   label = "5 km",         maxCm = 500000.0 },
+    { key = "10km",  label = "10 km",        maxCm = 1000000.0 },
+    { key = "25km",  label = "25 km",        maxCm = 2500000.0 },
+}
+
+local DISTANCE_OPTIONS_MARKER = {
+    { key = "inherit", label = "Inherit" },
+}
+for _, opt in ipairs(DISTANCE_OPTIONS_GLOBAL) do
+    DISTANCE_OPTIONS_MARKER[#DISTANCE_OPTIONS_MARKER + 1] = opt
+end
+
+local DISTANCE_MAX_CM = {}
+for _, opt in ipairs(DISTANCE_OPTIONS_GLOBAL) do
+    if opt.maxCm then DISTANCE_MAX_CM[opt.key] = opt.maxCm end
+end
+
+local ENVIRONMENT_OPTIONS_GLOBAL = {
+    { key = "everywhere",   label = "Everywhere" },
+    { key = "solar_system", label = "Solar System" },
+    { key = "sector",       label = "Sector" },
+    { key = "station_ship", label = "Station/Ship" },
+}
+
+local ENVIRONMENT_OPTIONS_MARKER = {
+    { key = "inherit", label = "Inherit" },
+}
+for _, opt in ipairs(ENVIRONMENT_OPTIONS_GLOBAL) do
+    ENVIRONMENT_OPTIONS_MARKER[#ENVIRONMENT_OPTIONS_MARKER + 1] = opt
+end
+
+local function GetOptionLabel(options, key, fallback)
+    for _, opt in ipairs(options) do
+        if opt.key == key then return opt.label end
+    end
+    return fallback or (options[1] and options[1].label) or ""
+end
+
+local function IsValidOptionKey(options, key)
+    if type(key) ~= "string" then return false end
+    for _, opt in ipairs(options) do
+        if opt.key == key then return true end
+    end
+    return false
+end
+
+--------------------------------------------------------------------------------
+-- Per-Save Sidecar Persistence (100% Save-Safe, stores exact RGB colors & rules)
 --------------------------------------------------------------------------------
 
 local State = {
-    saveKey       = "default",
-    colors        = {}, -- markerKey -> { R, G, B }
-    playerEnabled = {}, -- playerName -> bool
-    waypoints     = {}, -- array of { id, name, x, y, z, color = {R,G,B}, enabled }
-    nextWpId      = 1,
-    wpVersion     = 1,  -- incremented ONLY when waypoints change (avoids rebuilding CustomBox on native checkbox RefreshList!)
+    saveKey            = "default",
+    defaultDistance    = "any",        -- global default distance key
+    defaultEnvironment = "everywhere", -- global default environment key
+    colors             = {},           -- markerKey -> { R, G, B }
+    markerRules        = {},           -- markerKey -> { distance = "inherit"|..., environment = "inherit"|... }
+    playerEnabled      = {},           -- playerName -> bool
+    waypoints          = {},           -- array of { id, name, x, y, z, color = {R,G,B}, enabled, distance, environment }
+    nextWpId           = 1,
+    wpVersion          = 1,            -- incremented ONLY when waypoints change (avoids rebuilding CustomBox on native checkbox RefreshList!)
 }
 
 local function SafeStr(val)
@@ -139,6 +201,8 @@ local function SaveStateToDisk()
 
     local lines = { "{" }
     lines[#lines + 1] = string.format('  "nextWpId": %d,', tonumber(State.nextWpId) or 1)
+    lines[#lines + 1] = string.format('  "defaultDistance": "%s",', EscapeJson(State.defaultDistance or "any"))
+    lines[#lines + 1] = string.format('  "defaultEnvironment": "%s",', EscapeJson(State.defaultEnvironment or "everywhere"))
 
     lines[#lines + 1] = '  "colors": {'
     local cKeys = {}
@@ -149,6 +213,22 @@ local function SaveStateToDisk()
         local comma = (i < #cKeys) and "," or ""
         lines[#lines + 1] = string.format('    "%s": [%.4f, %.4f, %.4f]%s',
             EscapeJson(k), tonumber(c.R) or 0.42, tonumber(c.G) or 0.80, tonumber(c.B) or 1.0, comma)
+    end
+    lines[#lines + 1] = '  },'
+
+    lines[#lines + 1] = '  "markerRules": {'
+    local rKeys = {}
+    for k, r in pairs(State.markerRules) do
+        if r and ((r.distance and r.distance ~= "inherit") or (r.environment and r.environment ~= "inherit")) then
+            rKeys[#rKeys + 1] = k
+        end
+    end
+    table.sort(rKeys)
+    for i, k in ipairs(rKeys) do
+        local r = State.markerRules[k]
+        local comma = (i < #rKeys) and "," or ""
+        lines[#lines + 1] = string.format('    "%s": {"d": "%s", "e": "%s"}%s',
+            EscapeJson(k), EscapeJson(r.distance or "inherit"), EscapeJson(r.environment or "inherit"), comma)
     end
     lines[#lines + 1] = '  },'
 
@@ -169,11 +249,14 @@ local function SaveStateToDisk()
         local c = wp.color or DEFAULT_WP_COLOR
         local comma = (i < #State.waypoints) and "," or ""
         lines[#lines + 1] = string.format(
-            '    {"id": %d, "name": "%s", "x": %.2f, "y": %.2f, "z": %.2f, "r": %.4f, "g": %.4f, "b": %.4f, "enabled": %s}%s',
+            '    {"id": %d, "name": "%s", "x": %.2f, "y": %.2f, "z": %.2f, "r": %.4f, "g": %.4f, "b": %.4f, "enabled": %s, "d": "%s", "e": "%s"}%s',
             tonumber(wp.id) or i, EscapeJson(wp.name),
             tonumber(wp.x) or 0.0, tonumber(wp.y) or 0.0, tonumber(wp.z) or 0.0,
             tonumber(c.R) or 0.96, tonumber(c.G) or 0.72, tonumber(c.B) or 0.14,
-            (wp.enabled ~= false) and "true" or "false", comma
+            (wp.enabled ~= false) and "true" or "false",
+            EscapeJson(wp.distance or "inherit"),
+            EscapeJson(wp.environment or "inherit"),
+            comma
         )
     end
     lines[#lines + 1] = '  ]'
@@ -184,7 +267,10 @@ end
 
 local function LoadStateFromDisk(saveKey)
     State.saveKey = SanitizeSaveKey(saveKey)
+    State.defaultDistance = "any"
+    State.defaultEnvironment = "everywhere"
     State.colors = {}
+    State.markerRules = {}
     State.playerEnabled = {}
     State.waypoints = {}
     State.nextWpId = 1
@@ -197,10 +283,29 @@ local function LoadStateFromDisk(saveKey)
     local nid = raw:match('"nextWpId"%s*:%s*(%d+)')
     if nid then State.nextWpId = math.max(1, tonumber(nid) or 1) end
 
+    local defD = raw:match('"defaultDistance"%s*:%s*"([^"]+)"')
+    if IsValidOptionKey(DISTANCE_OPTIONS_GLOBAL, defD) then State.defaultDistance = defD end
+
+    local defE = raw:match('"defaultEnvironment"%s*:%s*"([^"]+)"')
+    if IsValidOptionKey(ENVIRONMENT_OPTIONS_GLOBAL, defE) then State.defaultEnvironment = defE end
+
     local colorsBlock = raw:match('"colors"%s*:%s*(%b{})')
     if colorsBlock then
         for k, r, g, b in colorsBlock:gmatch('"([^"]+)"%s*:%s*%[%s*([%-%.%d]+)%s*,%s*([%-%.%d]+)%s*,%s*([%-%.%d]+)%s*%]') do
             State.colors[k] = { R = tonumber(r) or 0.42, G = tonumber(g) or 0.80, B = tonumber(b) or 1.0 }
+        end
+    end
+
+    local rulesBlock = raw:match('"markerRules"%s*:%s*(%b{})')
+    if rulesBlock then
+        for k, objStr in rulesBlock:gmatch('"([^"]+)"%s*:%s*(%b{})') do
+            local d = objStr:match('"d"%s*:%s*"([^"]+)"') or "inherit"
+            local e = objStr:match('"e"%s*:%s*"([^"]+)"') or "inherit"
+            if not IsValidOptionKey(DISTANCE_OPTIONS_MARKER, d) then d = "inherit" end
+            if not IsValidOptionKey(ENVIRONMENT_OPTIONS_MARKER, e) then e = "inherit" end
+            if d ~= "inherit" or e ~= "inherit" then
+                State.markerRules[k] = { distance = d, environment = e }
+            end
         end
     end
 
@@ -223,15 +328,21 @@ local function LoadStateFromDisk(saveKey)
             local g = tonumber(objStr:match('"g"%s*:%s*([%-%.%d]+)')) or DEFAULT_WP_COLOR.G
             local b = tonumber(objStr:match('"b"%s*:%s*([%-%.%d]+)')) or DEFAULT_WP_COLOR.B
             local enStr = objStr:match('"enabled"%s*:%s*(true|false)')
+            local d = objStr:match('"d"%s*:%s*"([^"]+)"') or "inherit"
+            local e = objStr:match('"e"%s*:%s*"([^"]+)"') or "inherit"
+            if not IsValidOptionKey(DISTANCE_OPTIONS_MARKER, d) then d = "inherit" end
+            if not IsValidOptionKey(ENVIRONMENT_OPTIONS_MARKER, e) then e = "inherit" end
             if id and name and x and y and z then
                 State.waypoints[#State.waypoints + 1] = {
-                    id      = id,
-                    name    = name:gsub('\\"', '"'):gsub("\\\\", "\\"),
-                    x       = x,
-                    y       = y,
-                    z       = z,
-                    color   = { R = r, G = g, B = b },
-                    enabled = (enStr ~= "false"),
+                    id          = id,
+                    name        = name:gsub('\\"', '"'):gsub("\\\\", "\\"),
+                    x           = x,
+                    y           = y,
+                    z           = z,
+                    color       = { R = r, G = g, B = b },
+                    enabled     = (enStr ~= "false"),
+                    distance    = d,
+                    environment = e,
                 }
                 if id >= State.nextWpId then State.nextWpId = id + 1 end
             end
@@ -247,6 +358,28 @@ local function SetMarkerColor(key, rgb)
     if not key or key == "" or not rgb then return end
     State.colors[key] = { R = rgb.R, G = rgb.G, B = rgb.B }
     SaveStateToDisk()
+end
+
+local function GetMarkerRuleOverride(key)
+    local r = key and State.markerRules[key] or nil
+    return (r and r.distance) or "inherit", (r and r.environment) or "inherit"
+end
+
+local function SetMarkerRuleOverride(key, distKey, envKey)
+    if not key or key == "" then return end
+    local d = IsValidOptionKey(DISTANCE_OPTIONS_MARKER, distKey) and distKey or "inherit"
+    local e = IsValidOptionKey(ENVIRONMENT_OPTIONS_MARKER, envKey) and envKey or "inherit"
+    if d == "inherit" and e == "inherit" then
+        State.markerRules[key] = nil
+    else
+        State.markerRules[key] = { distance = d, environment = e }
+    end
+end
+
+local function ResolveEffectiveRules(distOverride, envOverride)
+    local d = (distOverride and distOverride ~= "inherit") and distOverride or (State.defaultDistance or "any")
+    local e = (envOverride and envOverride ~= "inherit") and envOverride or (State.defaultEnvironment or "everywhere")
+    return d, e
 end
 
 --------------------------------------------------------------------------------
@@ -2323,12 +2456,18 @@ local function EnhanceMapMarkersPanel(panel)
         end
     end
 
-    -- Prune orphaned temporary marker colors (e.g. deleted Abandoned Docks / temporary User pins) so JSON never grows indefinitely!
+    -- Prune orphaned temporary marker colors & rules (e.g. deleted Abandoned Docks / temporary User pins) so JSON never grows indefinitely!
     if nativeRowCount > 0 then
         local pruned = false
         for k in pairs(State.colors) do
             if not activeKeys[k] and k:sub(1, 7) ~= "player:" then
                 State.colors[k] = nil
+                pruned = true
+            end
+        end
+        for k in pairs(State.markerRules) do
+            if not activeKeys[k] and k:sub(1, 7) ~= "player:" then
+                State.markerRules[k] = nil
                 pruned = true
             end
         end
@@ -2578,11 +2717,12 @@ function Feature.RegisterHooks()
             if not Core.IsValidObj(entry) then return end
             local wp = CustomWaypointEntries[entry:GetAddress()]
             if not wp then
-                -- Native temporary marker deleted (e.g. Abandoned Dock under User): remove its saved color immediately!
+                -- Native temporary marker deleted (e.g. Abandoned Dock under User): remove its saved color & rules immediately!
                 local titleStr = ExtractTextFromWBPText(entry.TitleText)
-                if titleStr ~= "" and State.colors[titleStr] ~= nil then
+                if titleStr ~= "" and (State.colors[titleStr] ~= nil or State.markerRules[titleStr] ~= nil) then
                     ExecuteInGameThreadWithDelay(10, function()
                         State.colors[titleStr] = nil
+                        State.markerRules[titleStr] = nil
                         SaveStateToDisk()
                     end)
                 end
@@ -2735,7 +2875,10 @@ function Feature.RegisterHooks()
         function()
             ExecuteInGameThread(function()
                 State.saveKey = "new_game"
+                State.defaultDistance = "any"
+                State.defaultEnvironment = "everywhere"
                 State.colors = {}
+                State.markerRules = {}
                 State.playerEnabled = {}
                 State.waypoints = {}
                 State.nextWpId = 1
