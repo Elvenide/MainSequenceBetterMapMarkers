@@ -24,6 +24,8 @@ local PATHS = {
     WBPTextClass          = "/Game/Blueprints/Widgets/Basic/WBP_Text.WBP_Text_C",
     WBPButtonClass        = "/Game/Blueprints/Widgets/Basic/WBP_Button.WBP_Button_C",
     WBPTextInputClass     = "/Game/Blueprints/Widgets/Basic/WBP_TextInput.WBP_TextInput_C",
+    WBPDropdownClass      = "/Game/Blueprints/Widgets/Basic/WBP_Dropdown.WBP_Dropdown_C",
+    ComboBoxStringClass   = "/Script/UMG.ComboBoxString",
     ColourPalettesClass   = "/Game/Blueprints/Widgets/Display/WBP_ColourPalettes.WBP_ColourPalettes_C",
     MapMarkersClass       = "/Game/Blueprints/Widgets/Display/WBP_MapMarkers.WBP_MapMarkers_C",
     MapObjectEntryClass   = "/Game/Blueprints/Widgets/HUDs/Map/WBP_MapObjectEntry.WBP_MapObjectEntry_C",
@@ -90,6 +92,7 @@ local PALETTE_SWATCHES = {
 
 local DISTANCE_OPTIONS_GLOBAL = {
     { key = "any",   label = "Any Distance", maxCm = nil },
+    { key = "25m",   label = "25 m",         maxCm = 2500.0 },
     { key = "50m",   label = "50 m",         maxCm = 5000.0 },
     { key = "100m",  label = "100 m",        maxCm = 10000.0 },
     { key = "250m",  label = "250 m",        maxCm = 25000.0 },
@@ -117,7 +120,6 @@ local ENVIRONMENT_OPTIONS_GLOBAL = {
     { key = "everywhere",   label = "Everywhere" },
     { key = "solar_system", label = "Solar System" },
     { key = "sector",       label = "Sector" },
-    { key = "station_ship", label = "Station/Ship" },
 }
 
 local ENVIRONMENT_OPTIONS_MARKER = {
@@ -126,6 +128,12 @@ local ENVIRONMENT_OPTIONS_MARKER = {
 for _, opt in ipairs(ENVIRONMENT_OPTIONS_GLOBAL) do
     ENVIRONMENT_OPTIONS_MARKER[#ENVIRONMENT_OPTIONS_MARKER + 1] = opt
 end
+
+local ENVIRONMENT_OPTIONS_STATION_WP = {}
+for _, opt in ipairs(ENVIRONMENT_OPTIONS_MARKER) do
+    ENVIRONMENT_OPTIONS_STATION_WP[#ENVIRONMENT_OPTIONS_STATION_WP + 1] = opt
+end
+ENVIRONMENT_OPTIONS_STATION_WP[#ENVIRONMENT_OPTIONS_STATION_WP + 1] = { key = "same_station", label = "Same Station" }
 
 local function GetOptionLabel(options, key, fallback)
     for _, opt in ipairs(options) do
@@ -150,10 +158,11 @@ local State = {
     saveKey            = "default",
     defaultDistance    = "any",        -- global default distance key
     defaultEnvironment = "everywhere", -- global default environment key
+    defaultShipOnly    = false,        -- global default: only show markers while piloting a ship
     colors             = {},           -- markerKey -> { R, G, B }
-    markerRules        = {},           -- markerKey -> { distance = "inherit"|..., environment = "inherit"|... }
+    markerRules        = {},           -- markerKey -> { distance = "inherit"|..., environment = "inherit"|..., shipOnly = nil|bool }
     playerEnabled      = {},           -- playerName -> bool
-    waypoints          = {},           -- array of { id, name, x, y, z, color = {R,G,B}, enabled, distance, environment }
+    waypoints          = {},           -- array of { id, name, x, y, z, color = {R,G,B}, enabled, distance, environment, shipOnly, stationKey }
     nextWpId           = 1,
     wpVersion          = 1,            -- incremented ONLY when waypoints change (avoids rebuilding CustomBox on native checkbox RefreshList!)
 }
@@ -203,6 +212,7 @@ local function SaveStateToDisk()
     lines[#lines + 1] = string.format('  "nextWpId": %d,', tonumber(State.nextWpId) or 1)
     lines[#lines + 1] = string.format('  "defaultDistance": "%s",', EscapeJson(State.defaultDistance or "any"))
     lines[#lines + 1] = string.format('  "defaultEnvironment": "%s",', EscapeJson(State.defaultEnvironment or "everywhere"))
+    lines[#lines + 1] = string.format('  "defaultShipOnly": %s,', (State.defaultShipOnly == true) and "true" or "false")
 
     lines[#lines + 1] = '  "colors": {'
     local cKeys = {}
@@ -219,7 +229,7 @@ local function SaveStateToDisk()
     lines[#lines + 1] = '  "markerRules": {'
     local rKeys = {}
     for k, r in pairs(State.markerRules) do
-        if r and ((r.distance and r.distance ~= "inherit") or (r.environment and r.environment ~= "inherit")) then
+        if r and ((r.distance and r.distance ~= "inherit") or (r.environment and r.environment ~= "inherit") or (r.shipOnly ~= nil)) then
             rKeys[#rKeys + 1] = k
         end
     end
@@ -227,8 +237,9 @@ local function SaveStateToDisk()
     for i, k in ipairs(rKeys) do
         local r = State.markerRules[k]
         local comma = (i < #rKeys) and "," or ""
-        lines[#lines + 1] = string.format('    "%s": {"d": "%s", "e": "%s"}%s',
-            EscapeJson(k), EscapeJson(r.distance or "inherit"), EscapeJson(r.environment or "inherit"), comma)
+        local shipPart = (r.shipOnly ~= nil) and string.format(', "s": %s', r.shipOnly and "true" or "false") or ""
+        lines[#lines + 1] = string.format('    "%s": {"d": "%s", "e": "%s"%s}%s',
+            EscapeJson(k), EscapeJson(r.distance or "inherit"), EscapeJson(r.environment or "inherit"), shipPart, comma)
     end
     lines[#lines + 1] = '  },'
 
@@ -248,14 +259,18 @@ local function SaveStateToDisk()
     for i, wp in ipairs(State.waypoints) do
         local c = wp.color or DEFAULT_WP_COLOR
         local comma = (i < #State.waypoints) and "," or ""
+        local shipPart = (wp.shipOnly ~= nil) and string.format(', "s": %s', wp.shipOnly and "true" or "false") or ""
+        local skPart = (type(wp.stationKey) == "string" and wp.stationKey ~= "")
+            and string.format(', "sk": "%s"', EscapeJson(wp.stationKey)) or ""
         lines[#lines + 1] = string.format(
-            '    {"id": %d, "name": "%s", "x": %.2f, "y": %.2f, "z": %.2f, "r": %.4f, "g": %.4f, "b": %.4f, "enabled": %s, "d": "%s", "e": "%s"}%s',
+            '    {"id": %d, "name": "%s", "x": %.2f, "y": %.2f, "z": %.2f, "r": %.4f, "g": %.4f, "b": %.4f, "enabled": %s, "d": "%s", "e": "%s"%s%s}%s',
             tonumber(wp.id) or i, EscapeJson(wp.name),
             tonumber(wp.x) or 0.0, tonumber(wp.y) or 0.0, tonumber(wp.z) or 0.0,
             tonumber(c.R) or 0.96, tonumber(c.G) or 0.72, tonumber(c.B) or 0.14,
             (wp.enabled ~= false) and "true" or "false",
             EscapeJson(wp.distance or "inherit"),
             EscapeJson(wp.environment or "inherit"),
+            shipPart, skPart,
             comma
         )
     end
@@ -269,6 +284,7 @@ local function LoadStateFromDisk(saveKey)
     State.saveKey = SanitizeSaveKey(saveKey)
     State.defaultDistance = "any"
     State.defaultEnvironment = "everywhere"
+    State.defaultShipOnly = false
     State.colors = {}
     State.markerRules = {}
     State.playerEnabled = {}
@@ -289,6 +305,9 @@ local function LoadStateFromDisk(saveKey)
     local defE = raw:match('"defaultEnvironment"%s*:%s*"([^"]+)"')
     if IsValidOptionKey(ENVIRONMENT_OPTIONS_GLOBAL, defE) then State.defaultEnvironment = defE end
 
+    local defS = raw:match('"defaultShipOnly"%s*:%s*(true|false)')
+    if defS ~= nil then State.defaultShipOnly = (defS == "true") end
+
     local colorsBlock = raw:match('"colors"%s*:%s*(%b{})')
     if colorsBlock then
         for k, r, g, b in colorsBlock:gmatch('"([^"]+)"%s*:%s*%[%s*([%-%.%d]+)%s*,%s*([%-%.%d]+)%s*,%s*([%-%.%d]+)%s*%]') do
@@ -301,10 +320,12 @@ local function LoadStateFromDisk(saveKey)
         for k, objStr in rulesBlock:gmatch('"([^"]+)"%s*:%s*(%b{})') do
             local d = objStr:match('"d"%s*:%s*"([^"]+)"') or "inherit"
             local e = objStr:match('"e"%s*:%s*"([^"]+)"') or "inherit"
+            local sStr = objStr:match('"s"%s*:%s*(true|false)')
+            local sVal = (sStr == "true") and true or ((sStr == "false") and false or nil)
             if not IsValidOptionKey(DISTANCE_OPTIONS_MARKER, d) then d = "inherit" end
             if not IsValidOptionKey(ENVIRONMENT_OPTIONS_MARKER, e) then e = "inherit" end
-            if d ~= "inherit" or e ~= "inherit" then
-                State.markerRules[k] = { distance = d, environment = e }
+            if d ~= "inherit" or e ~= "inherit" or sVal ~= nil then
+                State.markerRules[k] = { distance = d, environment = e, shipOnly = sVal }
             end
         end
     end
@@ -330,8 +351,13 @@ local function LoadStateFromDisk(saveKey)
             local enStr = objStr:match('"enabled"%s*:%s*(true|false)')
             local d = objStr:match('"d"%s*:%s*"([^"]+)"') or "inherit"
             local e = objStr:match('"e"%s*:%s*"([^"]+)"') or "inherit"
+            local sStr = objStr:match('"s"%s*:%s*(true|false)')
+            local sVal = (sStr == "true") and true or ((sStr == "false") and false or nil)
+            local sk = objStr:match('"sk"%s*:%s*"([^"]*)"')
+            if sk == "" then sk = nil end
             if not IsValidOptionKey(DISTANCE_OPTIONS_MARKER, d) then d = "inherit" end
-            if not IsValidOptionKey(ENVIRONMENT_OPTIONS_MARKER, e) then e = "inherit" end
+            local envPool = sk and ENVIRONMENT_OPTIONS_STATION_WP or ENVIRONMENT_OPTIONS_MARKER
+            if not IsValidOptionKey(envPool, e) then e = "inherit" end
             if id and name and x and y and z then
                 State.waypoints[#State.waypoints + 1] = {
                     id          = id,
@@ -343,6 +369,8 @@ local function LoadStateFromDisk(saveKey)
                     enabled     = (enStr ~= "false"),
                     distance    = d,
                     environment = e,
+                    shipOnly    = sVal,
+                    stationKey  = sk,
                 }
                 if id >= State.nextWpId then State.nextWpId = id + 1 end
             end
@@ -362,24 +390,26 @@ end
 
 local function GetMarkerRuleOverride(key)
     local r = key and State.markerRules[key] or nil
-    return (r and r.distance) or "inherit", (r and r.environment) or "inherit"
+    return (r and r.distance) or "inherit", (r and r.environment) or "inherit", (r and r.shipOnly)
 end
 
-local function SetMarkerRuleOverride(key, distKey, envKey)
+local function SetMarkerRuleOverride(key, distKey, envKey, shipOnlyOvr)
     if not key or key == "" then return end
     local d = IsValidOptionKey(DISTANCE_OPTIONS_MARKER, distKey) and distKey or "inherit"
     local e = IsValidOptionKey(ENVIRONMENT_OPTIONS_MARKER, envKey) and envKey or "inherit"
-    if d == "inherit" and e == "inherit" then
+    local s = (type(shipOnlyOvr) == "boolean") and shipOnlyOvr or nil
+    if d == "inherit" and e == "inherit" and s == nil then
         State.markerRules[key] = nil
     else
-        State.markerRules[key] = { distance = d, environment = e }
+        State.markerRules[key] = { distance = d, environment = e, shipOnly = s }
     end
 end
 
-local function ResolveEffectiveRules(distOverride, envOverride)
+local function ResolveEffectiveRules(distOverride, envOverride, shipOnlyOverride)
     local d = (distOverride and distOverride ~= "inherit") and distOverride or (State.defaultDistance or "any")
     local e = (envOverride and envOverride ~= "inherit") and envOverride or (State.defaultEnvironment or "everywhere")
-    return d, e
+    local s = (shipOnlyOverride ~= nil) and (shipOnlyOverride == true) or (State.defaultShipOnly == true)
+    return d, e, s
 end
 
 --------------------------------------------------------------------------------
