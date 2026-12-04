@@ -1725,11 +1725,170 @@ local function TintMarkerContentCard(mcw, rgb)
     pcall(walk, mcw, 0)
 end
 
--- Zero-allocation 100ms timer for off-screen NameWidget alignment (no per-tick closures or tables -> flat 120 FPS!)
+-- Zero-allocation 100ms timer for off-screen NameWidget alignment + 200ms (5 Hz) visibility rule filtering!
 local OffscreenLabelLoopActive = false
 local ReusableTransVec = { X = 0.0, Y = 0.0 }
+local RuleEvalTickCounter = 0
+
+local SECTOR_RADIUS_CM_SQ       = 1000000.0 * 1000000.0 -- 10 km sector/asteroid-field neighborhood
+local STATION_INTERIOR_CM_SQ    = 25000.0 * 25000.0     -- 250 m same station/ship interior radius
+
+-- Reusable per-pass player context (sampled ONCE per 200ms pass, zero allocations!)
+local RulePlayerCtx = {
+    hasPos     = false,
+    px         = 0.0,
+    py         = 0.0,
+    pz         = 0.0,
+    sysAddr    = nil,
+    frameAddr  = nil,
+    shipAddr   = nil,
+}
+
+local function SampleRulePlayerContext()
+    RulePlayerCtx.hasPos = false
+    RulePlayerCtx.sysAddr = nil
+    RulePlayerCtx.frameAddr = nil
+    RulePlayerCtx.shipAddr = nil
+    local pc = Core.GetLocalPlayerController()
+    if not pc or not pc:IsValid() then return end
+    local pawn = pc.Pawn
+    if pawn and pawn:IsValid() and pawn.K2_GetActorLocation then
+        local loc = pawn:K2_GetActorLocation()
+        if loc and type(loc.X) == "number" then
+            RulePlayerCtx.px = loc.X
+            RulePlayerCtx.py = loc.Y or 0.0
+            RulePlayerCtx.pz = loc.Z or 0.0
+            RulePlayerCtx.hasPos = true
+        end
+    end
+    local po = pc.PlayerObject
+    if po and po:IsValid() then
+        if po.GetSolarSystem then
+            local ss = po:GetSolarSystem()
+            if ss and ss:IsValid() then RulePlayerCtx.sysAddr = ss:GetAddress() end
+        end
+        if po.GetFrame then
+            local fr = po:GetFrame()
+            if fr and fr:IsValid() then RulePlayerCtx.frameAddr = fr:GetAddress() end
+        end
+        local ship = po.PilotedShip
+        if ship and ship:IsValid() then RulePlayerCtx.shipAddr = ship:GetAddress() end
+    end
+end
+
+local function GetRulesForTrackedMarker(cached)
+    local dOvr, eOvr = "inherit", "inherit"
+    if cached.WaypointRef then
+        dOvr = cached.WaypointRef.distance or "inherit"
+        eOvr = cached.WaypointRef.environment or "inherit"
+    elseif cached.IsPlayer and cached.Name then
+        dOvr, eOvr = GetMarkerRuleOverride("player:" .. cached.Name)
+    elseif cached.Name then
+        dOvr, eOvr = GetMarkerRuleOverride(cached.Name)
+    end
+    return ResolveEffectiveRules(dOvr, eOvr)
+end
+
+local function EvaluateSingleMarkerRule(cached, marker)
+    local distRule, envRule = GetRulesForTrackedMarker(cached)
+    local shouldHide = false
+
+    if distRule ~= "any" or envRule ~= "everywhere" then
+        -- Obtain marker world position (from WaypointRef table or Actor:K2_GetActorLocation)
+        local mx, my, mz = nil, nil, nil
+        local mSysAddr = nil
+        local mObjAddr1, mObjAddr2 = nil, nil
+        if cached.WaypointRef then
+            mx, my, mz = cached.WaypointRef.x, cached.WaypointRef.y, cached.WaypointRef.z
+        end
+        local actor = marker.Actor
+        if actor and actor:IsValid() then
+            if mx == nil and actor.K2_GetActorLocation then
+                local loc = actor:K2_GetActorLocation()
+                if loc and type(loc.X) == "number" then
+                    mx, my, mz = loc.X, loc.Y or 0.0, loc.Z or 0.0
+                end
+            end
+            local ss = actor["Solar System"]
+            if ss and ss:IsValid() then mSysAddr = ss:GetAddress() end
+            local so = actor.SaveableObject
+            if so and so:IsValid() then mObjAddr1 = so:GetAddress() end
+            local sim = actor.SimObject
+            if sim and sim:IsValid() then mObjAddr2 = sim:GetAddress() end
+        end
+
+        local distSq = nil
+        if RulePlayerCtx.hasPos and mx ~= nil then
+            local dx = mx - RulePlayerCtx.px
+            local dy = my - RulePlayerCtx.py
+            local dz = mz - RulePlayerCtx.pz
+            distSq = dx * dx + dy * dy + dz * dz
+        end
+
+        -- 1. Distance rule check
+        if distRule ~= "any" then
+            local maxCm = DISTANCE_MAX_CM[distRule]
+            if maxCm and distSq ~= nil and distSq > (maxCm * maxCm) then
+                shouldHide = true
+            end
+        end
+
+        -- 2. Environment rule check
+        if not shouldHide and envRule ~= "everywhere" then
+            local sameSystem = (RulePlayerCtx.sysAddr == nil or mSysAddr == nil or RulePlayerCtx.sysAddr == mSysAddr)
+            if envRule == "solar_system" then
+                if not sameSystem then shouldHide = true end
+            elseif envRule == "sector" then
+                if not sameSystem then
+                    shouldHide = true
+                elseif distSq ~= nil and distSq > SECTOR_RADIUS_CM_SQ then
+                    shouldHide = true
+                end
+            elseif envRule == "station_ship" then
+                if RulePlayerCtx.frameAddr == nil and RulePlayerCtx.shipAddr == nil then
+                    shouldHide = true
+                elseif not sameSystem then
+                    shouldHide = true
+                else
+                    local matchedObj = false
+                    if RulePlayerCtx.frameAddr ~= nil and (mObjAddr1 == RulePlayerCtx.frameAddr or mObjAddr2 == RulePlayerCtx.frameAddr) then
+                        matchedObj = true
+                    elseif RulePlayerCtx.shipAddr ~= nil and (mObjAddr1 == RulePlayerCtx.shipAddr or mObjAddr2 == RulePlayerCtx.shipAddr) then
+                        matchedObj = true
+                    end
+                    if not matchedObj and (distSq == nil or distSq > STATION_INTERIOR_CM_SQ) then
+                        shouldHide = true
+                    end
+                end
+            end
+        end
+    end
+
+    -- Zero-overhead visibility toggle: only call SetVisibility when state actually flips!
+    if shouldHide ~= (cached.HiddenByRule == true) then
+        cached.HiddenByRule = shouldHide
+        if shouldHide then
+            marker:SetVisibility(1) -- Collapsed
+            local nameW = cached.NameWidget
+            if nameW and nameW:IsValid() then
+                cached.LastVis = 1
+                nameW:SetVisibility(1)
+            end
+        else
+            marker:SetVisibility(4) -- SelfHitTestInvisible (restores native HUD marker visibility)
+            cached.LastVis = nil
+        end
+    end
+end
 
 local function SyncSingleOffscreenMarker(cached, marker, nameW)
+    if cached.HiddenByRule == true then
+        if cached.LastVis ~= 1 then
+            cached.LastVis = 1
+            nameW:SetVisibility(1)
+        end
+        return
+    end
     if marker.OnScreen ~= false then
         if cached.LastVis ~= 1 then
             cached.LastVis = 1
@@ -1761,7 +1920,12 @@ local function SyncSingleOffscreenMarker(cached, marker, nameW)
     end
 end
 
-local function SyncAllOffscreenNameWidgets()
+local function SyncAllOffscreenNameWidgets(forceRuleEval)
+    RuleEvalTickCounter = RuleEvalTickCounter + 1
+    local evalRules = forceRuleEval or ((RuleEvalTickCounter % 2) == 0)
+    if evalRules then
+        pcall(SampleRulePlayerContext)
+    end
     local anyValid = false
     for addr, cached in pairs(TrackedHudMarkers) do
         local marker = cached and cached.Widget or nil
@@ -1769,6 +1933,9 @@ local function SyncAllOffscreenNameWidgets()
             TrackedHudMarkers[addr] = nil
         else
             anyValid = true
+            if evalRules then
+                pcall(EvaluateSingleMarkerRule, cached, marker)
+            end
             local nameW = cached.NameWidget
             if nameW and nameW:IsValid() then
                 pcall(SyncSingleOffscreenMarker, cached, marker, nameW)
@@ -1778,8 +1945,12 @@ local function SyncAllOffscreenNameWidgets()
     return anyValid
 end
 
+EvaluateAllMarkerRulesNow = function()
+    pcall(SyncAllOffscreenNameWidgets, true)
+end
+
 local function TickOffscreenLabels()
-    local ok, keep = pcall(SyncAllOffscreenNameWidgets)
+    local ok, keep = pcall(SyncAllOffscreenNameWidgets, false)
     if ok and keep then
         ExecuteInGameThreadWithDelay(100, TickOffscreenLabels)
     else
@@ -1823,8 +1994,15 @@ local function ApplyStylingToBuiltinHudMarker(marker, forceRestyle)
         return
     end
 
-    -- 1. Skip asteroid markers completely (native ore-colored cards, no off-screen name label)
-    if IsAsteroidMarker(marker, mName) then return end
+    -- 1. Skip asteroid markers for card tinting & name labels, but STILL ensure rule loop tracks them!
+    if IsAsteroidMarker(marker, mName) then
+        EnsureOffscreenLabelLoop()
+        if cached.HiddenByRule == true then pcall(marker.SetVisibility, marker, 1) end
+        return
+    end
+    if cached.HiddenByRule == true then
+        pcall(marker.SetVisibility, marker, 1)
+    end
 
     -- 1a. Apply custom colour to arrow AND on-screen card ONCE (or when colour changes)
     local customCol = (cached and cached.CustomColor) or State.colors[mName] or nil
@@ -2290,7 +2468,7 @@ EnsureHudOverlay = function()
         if wp.enabled ~= false then
             desired["wp:" .. tostring(wp.id)] = {
                 name = wp.name, x = wp.x, y = wp.y, z = wp.z,
-                color = wp.color or DEFAULT_WP_COLOR, isPlayer = false,
+                color = wp.color or DEFAULT_WP_COLOR, isPlayer = false, wpRef = wp,
             }
         end
     end
@@ -2338,6 +2516,8 @@ EnsureHudOverlay = function()
             th.Name = spec.name
             th.CustomColor = spec.color
             th.IsCustom = true
+            th.IsPlayer = spec.isPlayer
+            th.WaypointRef = spec.wpRef
             TrackedHudMarkers[addr] = th
             pcall(function()
                 if Core.IsValidObj(existing.Marker.MarkerContentWidget) then
@@ -2352,6 +2532,11 @@ EnsureHudOverlay = function()
                 SetActorNameProperties(actor, spec.name)
                 local markerW = CreateNativeMarkerInManager(mgr, actor, spec.name, spec.color)
                 if Core.IsValidObj(markerW) then
+                    local th = TrackedHudMarkers[markerW:GetAddress()]
+                    if th then
+                        th.IsPlayer = spec.isPlayer
+                        th.WaypointRef = spec.wpRef
+                    end
                     ActiveNativeMarkers[k] = {
                         Actor       = actor,
                         Marker      = markerW,
@@ -2367,6 +2552,7 @@ EnsureHudOverlay = function()
             end
         end
     end
+    if EvaluateAllMarkerRulesNow then pcall(EvaluateAllMarkerRulesNow) end
 
     -- Start lightweight 500ms position updater only if any live player marker is active (uses cached PlayerActor, zero FindAllOf!)
     if AnyPlayerMarkerEnabled() and not PlayerTrackerPollActive then
