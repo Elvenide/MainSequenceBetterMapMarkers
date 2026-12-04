@@ -158,9 +158,8 @@ local State = {
     saveKey            = "default",
     defaultDistance    = "any",        -- global default distance key
     defaultEnvironment = "everywhere", -- global default environment key
-    defaultShipOnly    = false,        -- global default: only show markers while piloting a ship
     colors             = {},           -- markerKey -> { R, G, B }
-    markerRules        = {},           -- markerKey -> { distance = "inherit"|..., environment = "inherit"|..., shipOnly = nil|bool }
+    markerRules        = {},           -- markerKey -> { distance = "inherit"|..., environment = "inherit"|..., shipOnly = bool }
     playerEnabled      = {},           -- playerName -> bool
     waypoints          = {},           -- array of { id, name, x, y, z, color = {R,G,B}, enabled, distance, environment, shipOnly, stationKey }
     nextWpId           = 1,
@@ -212,7 +211,6 @@ local function SaveStateToDisk()
     lines[#lines + 1] = string.format('  "nextWpId": %d,', tonumber(State.nextWpId) or 1)
     lines[#lines + 1] = string.format('  "defaultDistance": "%s",', EscapeJson(State.defaultDistance or "any"))
     lines[#lines + 1] = string.format('  "defaultEnvironment": "%s",', EscapeJson(State.defaultEnvironment or "everywhere"))
-    lines[#lines + 1] = string.format('  "defaultShipOnly": %s,', (State.defaultShipOnly == true) and "true" or "false")
 
     lines[#lines + 1] = '  "colors": {'
     local cKeys = {}
@@ -229,7 +227,7 @@ local function SaveStateToDisk()
     lines[#lines + 1] = '  "markerRules": {'
     local rKeys = {}
     for k, r in pairs(State.markerRules) do
-        if r and ((r.distance and r.distance ~= "inherit") or (r.environment and r.environment ~= "inherit") or (r.shipOnly ~= nil)) then
+        if r and ((r.distance and r.distance ~= "inherit") or (r.environment and r.environment ~= "inherit") or (r.shipOnly == true)) then
             rKeys[#rKeys + 1] = k
         end
     end
@@ -237,7 +235,7 @@ local function SaveStateToDisk()
     for i, k in ipairs(rKeys) do
         local r = State.markerRules[k]
         local comma = (i < #rKeys) and "," or ""
-        local shipPart = (r.shipOnly ~= nil) and string.format(', "s": %s', r.shipOnly and "true" or "false") or ""
+        local shipPart = (r.shipOnly == true) and ', "s": true' or ""
         lines[#lines + 1] = string.format('    "%s": {"d": "%s", "e": "%s"%s}%s',
             EscapeJson(k), EscapeJson(r.distance or "inherit"), EscapeJson(r.environment or "inherit"), shipPart, comma)
     end
@@ -259,7 +257,7 @@ local function SaveStateToDisk()
     for i, wp in ipairs(State.waypoints) do
         local c = wp.color or DEFAULT_WP_COLOR
         local comma = (i < #State.waypoints) and "," or ""
-        local shipPart = (wp.shipOnly ~= nil) and string.format(', "s": %s', wp.shipOnly and "true" or "false") or ""
+        local shipPart = (wp.shipOnly == true) and ', "s": true' or ""
         local skPart = (type(wp.stationKey) == "string" and wp.stationKey ~= "")
             and string.format(', "sk": "%s"', EscapeJson(wp.stationKey)) or ""
         lines[#lines + 1] = string.format(
@@ -284,7 +282,6 @@ local function LoadStateFromDisk(saveKey)
     State.saveKey = SanitizeSaveKey(saveKey)
     State.defaultDistance = "any"
     State.defaultEnvironment = "everywhere"
-    State.defaultShipOnly = false
     State.colors = {}
     State.markerRules = {}
     State.playerEnabled = {}
@@ -305,9 +302,6 @@ local function LoadStateFromDisk(saveKey)
     local defE = raw:match('"defaultEnvironment"%s*:%s*"([^"]+)"')
     if IsValidOptionKey(ENVIRONMENT_OPTIONS_GLOBAL, defE) then State.defaultEnvironment = defE end
 
-    local defS = raw:match('"defaultShipOnly"%s*:%s*(true|false)')
-    if defS ~= nil then State.defaultShipOnly = (defS == "true") end
-
     local colorsBlock = raw:match('"colors"%s*:%s*(%b{})')
     if colorsBlock then
         for k, r, g, b in colorsBlock:gmatch('"([^"]+)"%s*:%s*%[%s*([%-%.%d]+)%s*,%s*([%-%.%d]+)%s*,%s*([%-%.%d]+)%s*%]') do
@@ -320,11 +314,10 @@ local function LoadStateFromDisk(saveKey)
         for k, objStr in rulesBlock:gmatch('"([^"]+)"%s*:%s*(%b{})') do
             local d = objStr:match('"d"%s*:%s*"([^"]+)"') or "inherit"
             local e = objStr:match('"e"%s*:%s*"([^"]+)"') or "inherit"
-            local sStr = objStr:match('"s"%s*:%s*(true|false)')
-            local sVal = (sStr == "true") and true or ((sStr == "false") and false or nil)
+            local sVal = (objStr:match('"s"%s*:%s*(%a+)') == "true")
             if not IsValidOptionKey(DISTANCE_OPTIONS_MARKER, d) then d = "inherit" end
             if not IsValidOptionKey(ENVIRONMENT_OPTIONS_MARKER, e) then e = "inherit" end
-            if d ~= "inherit" or e ~= "inherit" or sVal ~= nil then
+            if d ~= "inherit" or e ~= "inherit" or sVal then
                 State.markerRules[k] = { distance = d, environment = e, shipOnly = sVal }
             end
         end
@@ -332,8 +325,10 @@ local function LoadStateFromDisk(saveKey)
 
     local playersBlock = raw:match('"playerEnabled"%s*:%s*(%b{})')
     if playersBlock then
-        for k, v in playersBlock:gmatch('"([^"]+)"%s*:%s*(true|false)') do
-            State.playerEnabled[k] = (v == "true")
+        for k, v in playersBlock:gmatch('"([^"]+)"%s*:%s*(%a+)') do
+            if v == "true" or v == "false" then
+                State.playerEnabled[k] = (v == "true")
+            end
         end
     end
 
@@ -348,11 +343,10 @@ local function LoadStateFromDisk(saveKey)
             local r = tonumber(objStr:match('"r"%s*:%s*([%-%.%d]+)')) or DEFAULT_WP_COLOR.R
             local g = tonumber(objStr:match('"g"%s*:%s*([%-%.%d]+)')) or DEFAULT_WP_COLOR.G
             local b = tonumber(objStr:match('"b"%s*:%s*([%-%.%d]+)')) or DEFAULT_WP_COLOR.B
-            local enStr = objStr:match('"enabled"%s*:%s*(true|false)')
+            local enStr = objStr:match('"enabled"%s*:%s*(%a+)')
             local d = objStr:match('"d"%s*:%s*"([^"]+)"') or "inherit"
             local e = objStr:match('"e"%s*:%s*"([^"]+)"') or "inherit"
-            local sStr = objStr:match('"s"%s*:%s*(true|false)')
-            local sVal = (sStr == "true") and true or ((sStr == "false") and false or nil)
+            local sVal = (objStr:match('"s"%s*:%s*(%a+)') == "true")
             local sk = objStr:match('"sk"%s*:%s*"([^"]*)"')
             if sk == "" then sk = nil end
             if not IsValidOptionKey(DISTANCE_OPTIONS_MARKER, d) then d = "inherit" end
@@ -390,26 +384,25 @@ end
 
 local function GetMarkerRuleOverride(key)
     local r = key and State.markerRules[key] or nil
-    return (r and r.distance) or "inherit", (r and r.environment) or "inherit", (r and r.shipOnly)
+    return (r and r.distance) or "inherit", (r and r.environment) or "inherit", (r and r.shipOnly == true) or false
 end
 
-local function SetMarkerRuleOverride(key, distKey, envKey, shipOnlyOvr)
+local function SetMarkerRuleOverride(key, distKey, envKey, shipOnly)
     if not key or key == "" then return end
     local d = IsValidOptionKey(DISTANCE_OPTIONS_MARKER, distKey) and distKey or "inherit"
     local e = IsValidOptionKey(ENVIRONMENT_OPTIONS_MARKER, envKey) and envKey or "inherit"
-    local s = (type(shipOnlyOvr) == "boolean") and shipOnlyOvr or nil
-    if d == "inherit" and e == "inherit" and s == nil then
+    local s = (shipOnly == true)
+    if d == "inherit" and e == "inherit" and not s then
         State.markerRules[key] = nil
     else
         State.markerRules[key] = { distance = d, environment = e, shipOnly = s }
     end
 end
 
-local function ResolveEffectiveRules(distOverride, envOverride, shipOnlyOverride)
+local function ResolveEffectiveRules(distOverride, envOverride, shipOnly)
     local d = (distOverride and distOverride ~= "inherit") and distOverride or (State.defaultDistance or "any")
     local e = (envOverride and envOverride ~= "inherit") and envOverride or (State.defaultEnvironment or "everywhere")
-    local s = (shipOnlyOverride ~= nil) and (shipOnlyOverride == true) or (State.defaultShipOnly == true)
-    return d, e, s
+    return d, e, (shipOnly == true)
 end
 
 --------------------------------------------------------------------------------
@@ -1296,9 +1289,8 @@ local function OpenMarkerSettingsDialog()
         if Core.IsValidObj(ds) then pcall(function() ds:SetPadding({ Left = 0.0, Top = 0.0, Right = 0.0, Bottom = 10.0 }) end) end
     end
 
-    local selDist     = State.defaultDistance or "any"
-    local selEnv      = State.defaultEnvironment or "everywhere"
-    local selShipOnly = (State.defaultShipOnly == true)
+    local selDist = State.defaultDistance or "any"
+    local selEnv  = State.defaultEnvironment or "everywhere"
 
     local distSel, getDistKey = CreateNativeSelectMenu(win, pc, outer, ActiveSettingsDropdowns, "Max Distance:", DISTANCE_OPTIONS_GLOBAL, selDist)
     if Core.IsValidObj(distSel) then
@@ -1310,15 +1302,6 @@ local function OpenMarkerSettingsDialog()
     if Core.IsValidObj(envSel) then
         local es = rootV:AddChildToVerticalBox(envSel)
         if Core.IsValidObj(es) then pcall(function() es:SetPadding({ Left = 0.0, Top = 0.0, Right = 0.0, Bottom = 8.0 }) end) end
-    end
-
-    local shipRow = CreateLabeledCheckboxRow(win, pc, outer, ActiveSettingsButtons, "Only show while flying ships",
-        function() return selShipOnly end,
-        function() selShipOnly = not selShipOnly end
-    )
-    if Core.IsValidObj(shipRow) then
-        local ss = rootV:AddChildToVerticalBox(shipRow)
-        if Core.IsValidObj(ss) then pcall(function() ss:SetPadding({ Left = 0.0, Top = 2.0, Right = 0.0, Bottom = 8.0 }) end) end
     end
 
     local vSpacer = Core.CreateRawWidget(PATHS.SpacerClass, outer)
@@ -1346,7 +1329,6 @@ local function OpenMarkerSettingsDialog()
         local saveBox, saveBtn = CreateOverlayButton(win, pc, outer, "Save", nil, 104.0, 34.0, function()
             State.defaultDistance    = getDistKey()
             State.defaultEnvironment = getEnvKey()
-            State.defaultShipOnly    = (selShipOnly == true)
             SaveStateToDisk()
             CloseMarkerSettingsDialog()
             if EvaluateAllMarkerRulesNow then pcall(EvaluateAllMarkerRulesNow) end
@@ -1416,18 +1398,16 @@ local function OpenUnifiedMarkerDialog(opts)
     local markerKey   = opts and opts.markerKey or nil
     local markerTitle = opts and opts.markerTitle or ""
     local selectedColor
-    local selDist, selEnv, initShipOvr
+    local selDist, selEnv, selShipOnly
     if isWaypoint then
         selectedColor = existingWp and existingWp.color or { R = DEFAULT_WP_COLOR.R, G = DEFAULT_WP_COLOR.G, B = DEFAULT_WP_COLOR.B }
         selDist     = (existingWp and existingWp.distance) or "inherit"
         selEnv      = (existingWp and existingWp.environment) or "inherit"
-        initShipOvr = existingWp and existingWp.shipOnly or nil
+        selShipOnly = (existingWp and existingWp.shipOnly == true) or false
     else
         selectedColor = (opts and opts.initialColor) or GetMarkerColor(markerKey, DEFAULT_COLOR)
-        selDist, selEnv, initShipOvr = GetMarkerRuleOverride(markerKey)
+        selDist, selEnv, selShipOnly = GetMarkerRuleOverride(markerKey)
     end
-    local selShipOnly = (initShipOvr ~= nil) and (initShipOvr == true) or (State.defaultShipOnly == true)
-    local shipOnlyTouched = false
     local envOptions = (isWaypoint and type(wpStationKey) == "string" and wpStationKey ~= "")
         and ENVIRONMENT_OPTIONS_STATION_WP or ENVIRONMENT_OPTIONS_MARKER
 
@@ -1557,7 +1537,6 @@ local function OpenUnifiedMarkerDialog(opts)
         function() return selShipOnly end,
         function()
             selShipOnly = not selShipOnly
-            shipOnlyTouched = true
         end
     )
     if Core.IsValidObj(shipRow) then
@@ -1605,7 +1584,7 @@ local function OpenUnifiedMarkerDialog(opts)
         local saveBox, saveBtn = CreateOverlayButton(win, pc, outer, "Save", nil, 104.0, 34.0, function()
             local finalDist = getDistKey()
             local finalEnv  = getEnvKey()
-            local finalShip = shipOnlyTouched and (selShipOnly == true) or initShipOvr
+            local finalShip = (selShipOnly == true)
             if isWaypoint then
                 local wpName = ""
                 pcall(function()
