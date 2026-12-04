@@ -946,8 +946,33 @@ local WpDialogHadCursor = false
 
 local ActiveSettingsWin = nil
 local ActiveSettingsButtons = {}
+local ActiveSettingsDropdowns = {}
 local SettingsDialogHadCursor = false
 local EvaluateAllMarkerRulesNow = nil
+
+local ActiveWpDropdowns = {}
+local DropdownStateByAddr = {} -- ddAddr -> { options = options, selectedKey = key }
+local DropdownHookRegistered = false
+
+local function EnsureDropdownOptionHook()
+    if DropdownHookRegistered then return end
+    local ok = Core.SafeRegisterHook(
+        "Function /Game/Blueprints/Widgets/Basic/WBP_Dropdown.WBP_Dropdown_C:OptionSelected",
+        function(self, OptionIndex)
+            pcall(function()
+                local dd = self and self:get() or nil
+                if not Core.IsValidObj(dd) then return end
+                local st = DropdownStateByAddr[dd:GetAddress()]
+                if not st or not st.options then return end
+                local idx = tonumber(OptionIndex and OptionIndex:get() or nil)
+                if idx ~= nil and st.options[idx + 1] then
+                    st.selectedKey = st.options[idx + 1].key
+                end
+            end)
+        end
+    )
+    if ok then DropdownHookRegistered = true end
+end
 
 local function IsWorldMapOpen()
     local pc = Core.GetLocalPlayerController()
@@ -1034,9 +1059,9 @@ local function ReadComboBoxKey(cb, options, fallbackKey)
     return fallbackKey
 end
 
--- Native select menu row using Main Sequence's WBP_Dropdown_C (or native UMG ComboBoxString fallback).
+-- Native select menu row using Main Sequence's WBP_Dropdown_C (with native UMG ComboBoxString fallback).
 -- Returns (rowWidget, getSelectedKeyFn).
-local function CreateNativeSelectMenu(parentWin, pc, outer, labelStr, options, initialKey)
+local function CreateNativeSelectMenu(parentWin, pc, outer, ddRegistry, labelStr, options, initialKey)
     local row = Core.CreateRawWidget(PATHS.HorizontalBoxClass, outer)
     if not Core.IsValidObj(row) then return nil, function() return initialKey end end
 
@@ -1061,26 +1086,49 @@ local function CreateNativeSelectMenu(parentWin, pc, outer, labelStr, options, i
         end)
     end
 
-    local activeCtrl = nil
     local ctrlWidget = nil
+    local getSelectedKey = nil
 
-    -- 1. Try Main Sequence's native WBP_Dropdown_C first
+    -- 1. Bind Main Sequence's native WBP_Dropdown_C directly (SetDropdownOptions + SetSelectedOption + OptionSelected hook)
     local dd = Core.CreateUserWidget(PATHS.WBPDropdownClass, parentWin, pc)
-    if Core.IsValidObj(dd) then
-        pcall(function() DumpClassSchemaOnce("WBP_Dropdown_C", dd:GetClass()) end)
-        local innerCb = FindChildComboBox(dd, 0)
-        if Core.IsValidObj(innerCb) and PopulateComboBox(innerCb, options, initialKey) then
-            activeCtrl = innerCb
+    if Core.IsValidObj(dd) and dd.SetDropdownOptions and dd.SetSelectedOption then
+        local ftexts = {}
+        local initIdx = 0
+        for i, opt in ipairs(options) do
+            ftexts[i] = Core.MakeText(opt.label)
+            if opt.key == initialKey then initIdx = i - 1 end
+        end
+        local okBind = pcall(function()
+            dd["Min Width"] = 196.0
+            dd:SetDropdownOptions(ftexts)
+            dd:SetSelectedOption(initIdx)
+        end)
+        if okBind then
+            EnsureDropdownOptionHook()
+            local ddAddr = dd:GetAddress()
+            local st = { options = options, selectedKey = initialKey }
+            DropdownStateByAddr[ddAddr] = st
+            if ddRegistry then ddRegistry[#ddRegistry + 1] = ddAddr end
             ctrlWidget = dd
-        elseif dd.AddOption and (dd.SetSelectedOption or dd.SetSelectedIndex) and (dd.GetSelectedOption or dd.GetSelectedIndex) then
-            if PopulateComboBox(dd, options, initialKey) then
-                activeCtrl = dd
-                ctrlWidget = dd
+            getSelectedKey = function()
+                -- Cross-check WBP_Text in case selection updated without triggering OptionSelected
+                local shown = nil
+                pcall(function()
+                    if Core.IsValidObj(dd) and Core.IsValidObj(dd.WBP_Text) then
+                        shown = ExtractTextFromWBPText(dd.WBP_Text)
+                    end
+                end)
+                if shown and shown ~= "" then
+                    for _, opt in ipairs(options) do
+                        if opt.label == shown then return opt.key end
+                    end
+                end
+                return st.selectedKey or initialKey
             end
         end
     end
 
-    -- 2. Native UMG ComboBoxString fallback (floating Slate popup, dark themed, zero layout push)
+    -- 2. Native UMG ComboBoxString fallback
     if not Core.IsValidObj(ctrlWidget) then
         local cb = Core.CreateRawWidget(PATHS.ComboBoxStringClass, outer)
         if Core.IsValidObj(cb) and PopulateComboBox(cb, options, initialKey) then
@@ -1101,8 +1149,10 @@ local function CreateNativeSelectMenu(parentWin, pc, outer, labelStr, options, i
                     end
                 end
             end)
-            activeCtrl = cb
             ctrlWidget = cb
+            getSelectedKey = function()
+                return ReadComboBoxKey(cb, options, initialKey)
+            end
         end
     end
 
@@ -1114,10 +1164,7 @@ local function CreateNativeSelectMenu(parentWin, pc, outer, labelStr, options, i
         end
     end
 
-    local function getSelectedKey()
-        return ReadComboBoxKey(activeCtrl, options, initialKey)
-    end
-    return row, getSelectedKey
+    return row, (getSelectedKey or function() return initialKey end)
 end
 
 -- Labeled native checkbox row for settings & marker edit dialogs
@@ -1159,6 +1206,10 @@ local function CloseMarkerSettingsDialog()
         Core.UnregisterWBPButtonClick(b)
     end
     ActiveSettingsButtons = {}
+    for _, ddAddr in ipairs(ActiveSettingsDropdowns) do
+        DropdownStateByAddr[ddAddr] = nil
+    end
+    ActiveSettingsDropdowns = {}
     if wasOpen then
         if Core.IsValidObj(ActiveSettingsWin.WBP_WindowHeader) and Core.IsValidObj(ActiveSettingsWin.WBP_WindowHeader.CloseButton) then
             Core.UnregisterWBPButtonClick(ActiveSettingsWin.WBP_WindowHeader.CloseButton)
@@ -1179,6 +1230,10 @@ local function CloseWaypointDialog()
         Core.UnregisterWBPButtonClick(b)
     end
     ActiveWpButtons = {}
+    for _, ddAddr in ipairs(ActiveWpDropdowns) do
+        DropdownStateByAddr[ddAddr] = nil
+    end
+    ActiveWpDropdowns = {}
     if Core.IsValidObj(ActiveWpPalWidget) then
         PaletteCallbackByWidget[ActiveWpPalWidget:GetAddress()] = nil
     end
@@ -1245,13 +1300,13 @@ local function OpenMarkerSettingsDialog()
     local selEnv      = State.defaultEnvironment or "everywhere"
     local selShipOnly = (State.defaultShipOnly == true)
 
-    local distSel, getDistKey = CreateNativeSelectMenu(win, pc, outer, "Max Distance:", DISTANCE_OPTIONS_GLOBAL, selDist)
+    local distSel, getDistKey = CreateNativeSelectMenu(win, pc, outer, ActiveSettingsDropdowns, "Max Distance:", DISTANCE_OPTIONS_GLOBAL, selDist)
     if Core.IsValidObj(distSel) then
         local ds = rootV:AddChildToVerticalBox(distSel)
         if Core.IsValidObj(ds) then pcall(function() ds:SetPadding({ Left = 0.0, Top = 0.0, Right = 0.0, Bottom = 8.0 }) end) end
     end
 
-    local envSel, getEnvKey = CreateNativeSelectMenu(win, pc, outer, "Environment:", ENVIRONMENT_OPTIONS_GLOBAL, selEnv)
+    local envSel, getEnvKey = CreateNativeSelectMenu(win, pc, outer, ActiveSettingsDropdowns, "Environment:", ENVIRONMENT_OPTIONS_GLOBAL, selEnv)
     if Core.IsValidObj(envSel) then
         local es = rootV:AddChildToVerticalBox(envSel)
         if Core.IsValidObj(es) then pcall(function() es:SetPadding({ Left = 0.0, Top = 0.0, Right = 0.0, Bottom = 8.0 }) end) end
@@ -1486,13 +1541,13 @@ local function OpenUnifiedMarkerDialog(opts)
     end
 
     -- 3. Per-marker Distance, Environment, and Ship-Only visibility rules
-    local distSel, getDistKey = CreateNativeSelectMenu(win, pc, outer, "Max Distance:", DISTANCE_OPTIONS_MARKER, selDist)
+    local distSel, getDistKey = CreateNativeSelectMenu(win, pc, outer, ActiveWpDropdowns, "Max Distance:", DISTANCE_OPTIONS_MARKER, selDist)
     if Core.IsValidObj(distSel) then
         local ds = rootV:AddChildToVerticalBox(distSel)
         if Core.IsValidObj(ds) then pcall(function() ds:SetPadding({ Left = 0.0, Top = 0.0, Right = 0.0, Bottom = 6.0 }) end) end
     end
 
-    local envSel, getEnvKey = CreateNativeSelectMenu(win, pc, outer, "Environment:", envOptions, selEnv)
+    local envSel, getEnvKey = CreateNativeSelectMenu(win, pc, outer, ActiveWpDropdowns, "Environment:", envOptions, selEnv)
     if Core.IsValidObj(envSel) then
         local es = rootV:AddChildToVerticalBox(envSel)
         if Core.IsValidObj(es) then pcall(function() es:SetPadding({ Left = 0.0, Top = 0.0, Right = 0.0, Bottom = 6.0 }) end) end
