@@ -10,10 +10,11 @@ It is designed to feel native to the base game—matching its exact UI style—a
 
 ## Features
 
-- **Custom Marker Colors**: Adds a native palette color button next to every checkbox in the World Map's **Map Markers** list so you can assign a distinct color to each station, ship, destination, player, or custom waypoint.
+- **Custom Marker Colors & Per-Marker Rules**: Adds a colored Edit button next to every checkbox in the World Map's **Map Markers** list so you can assign a distinct color and per-marker visibility rules (Max Distance & Environment, defaulting to `Inherit`) to each station, ship, destination, player, or custom waypoint.
+- **Distance & Environment Visibility Rules**: Click the Settings gear icon in the top-right of the **Map Markers** header bar to configure global default visibility rules for all markers—separate **Max Distance** presets (`Any Distance`, `50 m`–`25 km`) and **Environment** scopes (`Everywhere`, `Solar System`, `Sector`, `Station/Ship`)—with per-marker overrides in the Edit Marker / Waypoint dialog.
 - **Enhanced HUD Markers & Directional Arrows**: Tints both off-screen directional arrows and on-screen HUD marker cards to match your chosen color, and displays the marker's name alongside its distance on off-screen arrows.
-- **Live Player Markers**: Adds toggle checkboxes and palette color selectors next to each player in the Map Markers list so you can track teammates' live positions on your HUD.
-- **Custom Waypoints**: Press U (rebindable in **Settings → Controls**) to open a native-styled Waypoint dialog at your exact camera location—set a custom name, pick a palette color, or edit/delete existing waypoints. All custom waypoints appear at the bottom of the Map Markers list and are persisted locally per save (zero save-file mutation).
+- **Live Player Markers**: Adds toggle checkboxes and edit buttons next to each player in the Map Markers list so you can track teammates' live positions on your HUD.
+- **Custom Waypoints**: Press U (rebindable in **Settings → Controls**) to open a native-styled Waypoint dialog at your exact camera location—set a custom name, pick a palette color, configure visibility rules, or edit/delete existing waypoints. All custom waypoints appear at the bottom of the Map Markers list and are persisted locally per save (zero save-file mutation).
 
 ## Screenshots
 
