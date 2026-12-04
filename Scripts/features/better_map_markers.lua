@@ -1893,11 +1893,8 @@ local HudMarkerDiagLogged = false
 local TrackedDistanceTexts = {} -- distanceTextAddr -> markerName (for O(1) WBP_Text_C:SetText name injection!)
 
 local function IsWarpJumpMarker(marker, mName)
-    if type(mName) == "string" then
-        local low = mName:lower()
-        if low == "jump target" or low == "warp target" or low == "warp destination" or low == "jump destination" then
-            return true
-        end
+    if type(mName) == "string" and mName:lower() == "warp destination" then
+        return true
     end
     local isJump = false
     pcall(function()
@@ -1922,7 +1919,6 @@ local function IsWarpJumpMarker(marker, mName)
 end
 
 local function IsAsteroidMarker(marker, mName)
-    if type(mName) == "string" and mName:lower():find("asteroid", 1, true) then return true end
     local isAst = false
     pcall(function()
         if Core.IsValidObj(marker) then
@@ -3069,11 +3065,8 @@ local function EnhanceMapObjectEntry(entry, pc, isPlayerRow)
     end
     if titleStr == "" then return end
 
-    -- Never customize warp jump destination markers or asteroid/resource markers
-    local titleLow = titleStr:lower()
-    if titleLow:find("asteroid", 1, true)
-        or titleLow == "jump target" or titleLow == "warp target"
-        or titleLow == "warp destination" or titleLow == "jump destination" then
+    -- Never customize Warp Destination markers or asteroid/resource objects (class-based, never substring-matching user titles!)
+    if titleStr:lower() == "warp destination" then
         return
     end
     if Core.IsValidObj(so) then
