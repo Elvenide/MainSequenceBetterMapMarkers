@@ -949,7 +949,7 @@ local DropdownHookRegistered = false
 
 local function EnsureDropdownOptionHook()
     if DropdownHookRegistered then return end
-    local ok = Core.SafeRegisterHook(
+    local ok = Core.TryRegisterHook(
         "Function /Game/Blueprints/Widgets/Basic/WBP_Dropdown.WBP_Dropdown_C:OptionSelected",
         function(self, OptionIndex)
             pcall(function()
