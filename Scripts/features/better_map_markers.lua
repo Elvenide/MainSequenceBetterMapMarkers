@@ -1938,8 +1938,7 @@ local OffscreenLabelLoopActive = false
 local ReusableTransVec = { X = 0.0, Y = 0.0 }
 local RuleEvalTickCounter = 0
 
-local SECTOR_RADIUS_CM_SQ       = 1000000.0 * 1000000.0 -- 10 km sector/asteroid-field neighborhood
-local STATION_INTERIOR_CM_SQ    = 25000.0 * 25000.0     -- 250 m same station/ship interior radius
+local SECTOR_RADIUS_CM_SQ = 1000000.0 * 1000000.0 -- 10 km sector/asteroid-field neighborhood
 
 -- Reusable per-pass player context (sampled ONCE per 200ms pass, zero allocations!)
 local RulePlayerCtx = {
@@ -1950,13 +1949,17 @@ local RulePlayerCtx = {
     sysAddr    = nil,
     frameAddr  = nil,
     shipAddr   = nil,
+    stationKey = nil,
 }
+local LastSampledFrameAddr  = nil
+local LastSampledStationKey = nil
 
 local function SampleRulePlayerContext()
     RulePlayerCtx.hasPos = false
     RulePlayerCtx.sysAddr = nil
     RulePlayerCtx.frameAddr = nil
     RulePlayerCtx.shipAddr = nil
+    RulePlayerCtx.stationKey = nil
     local pc = Core.GetLocalPlayerController()
     if not pc or not pc:IsValid() then return end
     local pawn = pc.Pawn
@@ -1981,31 +1984,53 @@ local function SampleRulePlayerContext()
         end
         local ship = po.PilotedShip
         if ship and ship:IsValid() then RulePlayerCtx.shipAddr = ship:GetAddress() end
+
+        -- Resolve current station key ONLY when frame changes (zero per-tick overhead!)
+        if RulePlayerCtx.shipAddr ~= nil or RulePlayerCtx.frameAddr == nil then
+            LastSampledFrameAddr = nil
+            LastSampledStationKey = nil
+            RulePlayerCtx.stationKey = nil
+        else
+            if RulePlayerCtx.frameAddr ~= LastSampledFrameAddr then
+                LastSampledFrameAddr = RulePlayerCtx.frameAddr
+                LastSampledStationKey = nil
+                local okSt, inStation, walkFrame, station = pcall(StationData.IsPlayerInStation, pc)
+                if okSt and inStation then
+                    LastSampledStationKey = StationData.GetObjectKey(station or walkFrame)
+                end
+            end
+            RulePlayerCtx.stationKey = LastSampledStationKey
+        end
     end
 end
 
 local function GetRulesForTrackedMarker(cached)
-    local dOvr, eOvr = "inherit", "inherit"
+    local dOvr, eOvr, sOvr = "inherit", "inherit", nil
     if cached.WaypointRef then
         dOvr = cached.WaypointRef.distance or "inherit"
         eOvr = cached.WaypointRef.environment or "inherit"
+        sOvr = cached.WaypointRef.shipOnly
     elseif cached.IsPlayer and cached.Name then
-        dOvr, eOvr = GetMarkerRuleOverride("player:" .. cached.Name)
+        dOvr, eOvr, sOvr = GetMarkerRuleOverride("player:" .. cached.Name)
     elseif cached.Name then
-        dOvr, eOvr = GetMarkerRuleOverride(cached.Name)
+        dOvr, eOvr, sOvr = GetMarkerRuleOverride(cached.Name)
     end
-    return ResolveEffectiveRules(dOvr, eOvr)
+    return ResolveEffectiveRules(dOvr, eOvr, sOvr)
 end
 
 local function EvaluateSingleMarkerRule(cached, marker)
-    local distRule, envRule = GetRulesForTrackedMarker(cached)
+    local distRule, envRule, shipOnly = GetRulesForTrackedMarker(cached)
     local shouldHide = false
 
-    if distRule ~= "any" or envRule ~= "everywhere" then
+    -- 1. Ship-only filter (only show while piloting any ship)
+    if shipOnly and RulePlayerCtx.shipAddr == nil then
+        shouldHide = true
+    end
+
+    if not shouldHide and (distRule ~= "any" or envRule ~= "everywhere") then
         -- Obtain marker world position (from WaypointRef table or Actor:K2_GetActorLocation)
         local mx, my, mz = nil, nil, nil
         local mSysAddr = nil
-        local mObjAddr1, mObjAddr2 = nil, nil
         if cached.WaypointRef then
             mx, my, mz = cached.WaypointRef.x, cached.WaypointRef.y, cached.WaypointRef.z
         end
@@ -2019,10 +2044,6 @@ local function EvaluateSingleMarkerRule(cached, marker)
             end
             local ss = actor["Solar System"]
             if ss and ss:IsValid() then mSysAddr = ss:GetAddress() end
-            local so = actor.SaveableObject
-            if so and so:IsValid() then mObjAddr1 = so:GetAddress() end
-            local sim = actor.SimObject
-            if sim and sim:IsValid() then mObjAddr2 = sim:GetAddress() end
         end
 
         local distSq = nil
@@ -2033,7 +2054,7 @@ local function EvaluateSingleMarkerRule(cached, marker)
             distSq = dx * dx + dy * dy + dz * dz
         end
 
-        -- 1. Distance rule check
+        -- 2. Distance rule check
         if distRule ~= "any" then
             local maxCm = DISTANCE_MAX_CM[distRule]
             if maxCm and distSq ~= nil and distSq > (maxCm * maxCm) then
@@ -2041,7 +2062,7 @@ local function EvaluateSingleMarkerRule(cached, marker)
             end
         end
 
-        -- 2. Environment rule check
+        -- 3. Environment rule check
         if not shouldHide and envRule ~= "everywhere" then
             local sameSystem = (RulePlayerCtx.sysAddr == nil or mSysAddr == nil or RulePlayerCtx.sysAddr == mSysAddr)
             if envRule == "solar_system" then
@@ -2052,21 +2073,10 @@ local function EvaluateSingleMarkerRule(cached, marker)
                 elseif distSq ~= nil and distSq > SECTOR_RADIUS_CM_SQ then
                     shouldHide = true
                 end
-            elseif envRule == "station_ship" then
-                if RulePlayerCtx.frameAddr == nil and RulePlayerCtx.shipAddr == nil then
+            elseif envRule == "same_station" then
+                local wpStationKey = cached.WaypointRef and cached.WaypointRef.stationKey or nil
+                if not wpStationKey or wpStationKey == "" or RulePlayerCtx.stationKey ~= wpStationKey then
                     shouldHide = true
-                elseif not sameSystem then
-                    shouldHide = true
-                else
-                    local matchedObj = false
-                    if RulePlayerCtx.frameAddr ~= nil and (mObjAddr1 == RulePlayerCtx.frameAddr or mObjAddr2 == RulePlayerCtx.frameAddr) then
-                        matchedObj = true
-                    elseif RulePlayerCtx.shipAddr ~= nil and (mObjAddr1 == RulePlayerCtx.shipAddr or mObjAddr2 == RulePlayerCtx.shipAddr) then
-                        matchedObj = true
-                    end
-                    if not matchedObj and (distSq == nil or distSq > STATION_INTERIOR_CM_SQ) then
-                        shouldHide = true
-                    end
                 end
             end
         end
