@@ -1888,6 +1888,35 @@ end
 local HudMarkerDiagLogged = false
 local TrackedDistanceTexts = {} -- distanceTextAddr -> markerName (for O(1) WBP_Text_C:SetText name injection!)
 
+local function IsWarpJumpMarker(marker, mName)
+    if type(mName) == "string" then
+        local low = mName:lower()
+        if low:find("jump target", 1, true) or low:find("warp", 1, true) or low:find("jump destination", 1, true) then
+            return true
+        end
+    end
+    local isJump = false
+    pcall(function()
+        if Core.IsValidObj(marker) then
+            local objs = { marker, marker.DMSObject, marker.Actor, marker.MarkerContentWidget }
+            if Core.IsValidObj(marker.Actor) then
+                objs[#objs + 1] = marker.Actor.SaveableObject
+                objs[#objs + 1] = marker.Actor.SimObject
+            end
+            for _, o in ipairs(objs) do
+                if Core.IsValidObj(o) then
+                    local cn = SafeStr(o:GetClass():GetFName()):lower()
+                    if cn:find("jumptarget", 1, true) or cn:find("warp", 1, true) then
+                        isJump = true
+                        return
+                    end
+                end
+            end
+        end
+    end)
+    return isJump
+end
+
 local function IsAsteroidMarker(marker, mName)
     if type(mName) == "string" and mName:lower():find("asteroid", 1, true) then return true end
     local isAst = false
@@ -2224,6 +2253,11 @@ local function ApplyStylingToBuiltinHudMarker(marker, forceRestyle)
     local mName = (cached and IsValidMarkerLabel(cached.Name) and cached.Name) or nil
     if not mName then
         mName = ResolveHudMarkerName(marker)
+    end
+    -- Never customize or hide warp jump destination markers (high-priority immediate action markers)
+    if IsWarpJumpMarker(marker, mName) then
+        TrackedHudMarkers[addr] = nil
+        return
     end
     if cached then
         cached.Widget = marker
@@ -3031,11 +3065,16 @@ local function EnhanceMapObjectEntry(entry, pc, isPlayerRow)
     end
     if titleStr == "" then return end
 
-    -- Never show palette color customizability for asteroid/resource markers (they always use base game's ore/white colors)
-    if titleStr:lower():find("asteroid", 1, true) then return end
+    -- Never customize warp jump destination markers or asteroid/resource markers
+    local titleLow = titleStr:lower()
+    if titleLow:find("asteroid", 1, true) or titleLow:find("jump target", 1, true)
+        or titleLow:find("warp", 1, true) or titleLow:find("jump destination", 1, true) then
+        return
+    end
     if Core.IsValidObj(so) then
         local soClsLow = SafeStr(so:GetClass():GetFName()):lower()
-        if soClsLow:find("asteroid", 1, true) or soClsLow:find("resource", 1, true) then
+        if soClsLow:find("asteroid", 1, true) or soClsLow:find("resource", 1, true)
+            or soClsLow:find("jumptarget", 1, true) or soClsLow:find("warp", 1, true) then
             return
         end
     end
