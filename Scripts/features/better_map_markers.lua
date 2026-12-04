@@ -822,31 +822,7 @@ local function DumpClassSchemaOnce(tag, cls)
     end)
 end
 
-local ColourDiagLogged = false
-
 local function BuildColourPickerGrid(parentWin, pc, outer, btnRegistry, onColorPicked)
-    if not ColourDiagLogged then
-        ColourDiagLogged = true
-        -- One-shot log of any native Colour/Color/Picker widget classes so we can adopt native HSV picker if present
-        pcall(function()
-            local okAll, list = pcall(FindAllOf, "WidgetBlueprintGeneratedClass")
-            if okAll and list then
-                local matches = {}
-                for _, c in ipairs(list) do
-                    if Core.IsValidObj(c) then
-                        local n = SafeStr(c:GetFName())
-                        local low = n:lower()
-                        if low:find("colour", 1, true) or low:find("color", 1, true) or low:find("picker", 1, true) or low:find("palette", 1, true) then
-                            matches[#matches + 1] = n
-                        end
-                    end
-                end
-                table.sort(matches)
-                Core.Log("[BetterMapMarkers] Native colour classes: " .. table.concat(matches, ", "))
-            end
-        end)
-    end
-
     local gridV = Core.CreateRawWidget(PATHS.VerticalBoxClass, outer)
     if not Core.IsValidObj(gridV) then return nil end
     local colsPerRow = 8
@@ -1867,20 +1843,6 @@ local function ResolveHudMarkerName(marker)
                         end
                     end
                 end
-                local okAll, ships = pcall(FindAllOf, "DMSShip")
-                if okAll and ships then
-                    for _, sh in ipairs(ships) do
-                        if Core.IsValidObj(sh) and sh.K2_GetActorLocation then
-                            local sl = sh:K2_GetActorLocation()
-                            local sn = nil
-                            pcall(function()
-                                if sh.Blueprint ~= nil then sn = SafeStr(sh.Blueprint.DisplayName) end
-                                if not IsValidMarkerLabel(sn) then sn = SafeStr(sh.DisplayName or sh.Name) end
-                            end)
-                            if sl and sn then checkCandidate(sn, sl.X, sl.Y, sl.Z) end
-                        end
-                    end
-                end
                 if bestName then name = bestName end
             end
         end)
@@ -2400,18 +2362,49 @@ local function ApplyStylingToBuiltinHudMarker(marker, forceRestyle)
     end)
 end
 
-RefreshAllBuiltinHudMarkers = function()
-    local okAll, list = pcall(FindAllOf, "WBP_HUDMarker_C")
-    if okAll and list then
-        for _, m in ipairs(list) do
-            if Core.IsValidObj(m) then
-                pcall(ApplyStylingToBuiltinHudMarker, m, true)
-            end
+local CachedHudMarkerManager = nil
+
+local function GetActiveHudMarkerManager()
+    if Core.IsValidObj(CachedHudMarkerManager) and Core.IsValidObj(CachedHudMarkerManager.CanvasPanel) then
+        return CachedHudMarkerManager
+    end
+    CachedHudMarkerManager = nil
+    local okM, mgr = pcall(FindFirstOf, "WBP_HUDMarkerManager_C")
+    if okM and Core.IsValidObj(mgr) and Core.IsValidObj(mgr.CanvasPanel) then
+        CachedHudMarkerManager = mgr
+        DumpClassSchemaOnce("WBP_HUDMarkerManager", mgr:GetClass())
+        return mgr
+    end
+    return nil
+end
+
+local function ForEachManagerMarkerWidget(mgr, fn)
+    if not Core.IsValidObj(mgr) then return end
+    pcall(function()
+        local arr = mgr.MarkerWidgets
+        if arr and arr.ForEach then
+            arr:ForEach(function(_, elem)
+                local w = Core.UnwrapArrayElem(elem)
+                if Core.IsValidObj(w) then fn(w) end
+            end)
         end
+    end)
+end
+
+RefreshAllBuiltinHudMarkers = function()
+    local seen = {}
+    local mgr = GetActiveHudMarkerManager()
+    if Core.IsValidObj(mgr) then
+        ForEachManagerMarkerWidget(mgr, function(m)
+            seen[m:GetAddress()] = true
+            pcall(ApplyStylingToBuiltinHudMarker, m, true)
+        end)
     end
     for addr, entry in pairs(TrackedHudMarkers) do
         if not entry or not Core.IsValidObj(entry.Widget) then
             TrackedHudMarkers[addr] = nil
+        elseif not seen[addr] then
+            pcall(ApplyStylingToBuiltinHudMarker, entry.Widget, true)
         end
     end
 end
@@ -2423,19 +2416,6 @@ end
 
 local ActiveNativeMarkers = {} -- key -> { Actor, Marker, Name, Color, IsPlayer, PlayerName }
 local PlayerTrackerPollActive = false
-
-local function GetActiveHudMarkerManager()
-    local okM, mgrList = pcall(FindAllOf, "WBP_HUDMarkerManager_C")
-    if okM and mgrList then
-        for _, mgr in ipairs(mgrList) do
-            if Core.IsValidObj(mgr) and Core.IsValidObj(mgr.CanvasPanel) then
-                DumpClassSchemaOnce("WBP_HUDMarkerManager", mgr:GetClass())
-                return mgr
-            end
-        end
-    end
-    return nil
-end
 
 local function SpawnTransientPinActor(pc, x, y, z)
     if not Core.IsValidObj(pc) then return nil end
@@ -2582,19 +2562,14 @@ local function CreateNativeMarkerInManager(mgr, actor, displayName, rgb)
         end
     end)
 
-    -- Snapshot existing WBP_HUDMarker_C instances (and grab a built-in pinned marker's exact LifetimeEnd for reference!)
+    -- Snapshot existing WBP_HUDMarker_C instances directly from mgr.MarkerWidgets (ZERO FindAllOf!)
     local before = {}
     local builtinLifetimeEnd = 0.0
-    local okB, listB = pcall(FindAllOf, "WBP_HUDMarker_C")
-    if okB and listB then
-        for _, w in ipairs(listB) do
-            if Core.IsValidObj(w) then
-                before[w:GetAddress()] = true
-                local le = tonumber(w.LifetimeEnd)
-                if le ~= nil then builtinLifetimeEnd = le end
-            end
-        end
-    end
+    ForEachManagerMarkerWidget(mgr, function(w)
+        before[w:GetAddress()] = true
+        local le = tonumber(w.LifetimeEnd)
+        if le ~= nil then builtinLifetimeEnd = le end
+    end)
 
     local lc = MakeLinearColor(rgb, 1.0)
     local created = nil
@@ -2611,17 +2586,13 @@ local function CreateNativeMarkerInManager(mgr, actor, displayName, rgb)
         end
     end)
 
-    -- Identify the newly spawned WBP_HUDMarker_C
+    -- Identify the newly spawned WBP_HUDMarker_C directly from mgr.MarkerWidgets (ZERO FindAllOf!)
     if not Core.IsValidObj(created) then
-        local okA, listA = pcall(FindAllOf, "WBP_HUDMarker_C")
-        if okA and listA then
-            for _, w in ipairs(listA) do
-                if Core.IsValidObj(w) and not before[w:GetAddress()] then
-                    created = w
-                    break
-                end
+        ForEachManagerMarkerWidget(mgr, function(w)
+            if not Core.IsValidObj(created) and not before[w:GetAddress()] then
+                created = w
             end
-        end
+        end)
     end
 
     if Core.IsValidObj(created) then
@@ -2896,98 +2867,88 @@ local CustomWaypointEntries = {} -- entryAddr -> wp table
 
 local function NavigateWorldMapToLocation(wx, wy, wz)
     pcall(function()
-        local okP, poiList = pcall(FindAllOf, "WBP_MapPOIList_C")
-        if not (okP and poiList) then return end
-        for _, poi in ipairs(poiList) do
-            if Core.IsValidObj(poi) and Core.IsValidObj(poi.MapPawn) then
-                local mp = poi.MapPawn
-                local scale = 0.01 -- Default Sector scale (verified from MapView:GetCurrentScale() = 0.01)
-                pcall(function()
-                    if Core.IsValidObj(mp.MapView) and mp.MapView.GetCurrentScale then
-                        local s = tonumber(mp.MapView:GetCurrentScale())
-                        if s and s > 0 then scale = s end
+        -- O(1) direct BP_MapPawn_C lookup via local PlayerController.Pawn (ZERO FindAllOf!)
+        local pc = Core.GetLocalPlayerController()
+        if not Core.IsValidObj(pc) or not Core.IsValidObj(pc.Pawn) then return end
+        local mp = pc.Pawn
+        if SafeStr(mp:GetClass():GetFName()) ~= "BP_MapPawn_C" then return end
+
+        local scale = 0.01 -- Default Sector scale (verified from MapView:GetCurrentScale() = 0.01)
+        pcall(function()
+            if Core.IsValidObj(mp.MapView) and mp.MapView.GetCurrentScale then
+                local s = tonumber(mp.MapView:GetCurrentScale())
+                if s and s > 0 then scale = s end
+            end
+        end)
+
+        local targetWX, targetWY, targetWZ = tonumber(wx) or 0.0, tonumber(wy) or 0.0, tonumber(wz) or 0.0
+        local mapX, mapY, mapZ = targetWX * scale, targetWY * scale, targetWZ * scale
+
+        -- O(1) single-actor Sector origin calibration via FindFirstOf (ZERO FindAllOf!)
+        pcall(function()
+            local okMA, ma = pcall(FindFirstOf, "BP_MapActorBase_C")
+            if okMA and Core.IsValidObj(ma) and ma.K2_GetActorLocation and ma.GetSimulationObject then
+                local sim = ma:GetSimulationObject()
+                if Core.IsValidObj(sim) then
+                    local sWorld = nil
+                    if sim.GetWorldLocation then
+                        sWorld = sim:GetWorldLocation()
+                    elseif sim.K2_GetActorLocation then
+                        sWorld = sim:K2_GetActorLocation()
                     end
-                end)
-
-                local targetWX, targetWY, targetWZ = tonumber(wx) or 0.0, tonumber(wy) or 0.0, tonumber(wz) or 0.0
-                local mapX, mapY, mapZ = targetWX * scale, targetWY * scale, targetWZ * scale
-                local calibrated = false
-
-                -- Calibrate Sector map origin (subtracting CenterChunk!) using any BP_MapActorBase_C whose
-                -- SimulationObject has a real world location: W_map = S_map + (W_world - S_world) * scale!
-                pcall(function()
-                    local okMA, mapActors = pcall(FindAllOf, "BP_MapActorBase_C")
-                    if okMA and mapActors then
-                        for _, ma in ipairs(mapActors) do
-                            if Core.IsValidObj(ma) and ma.K2_GetActorLocation and ma.GetSimulationObject then
-                                local sim = ma:GetSimulationObject()
-                                if Core.IsValidObj(sim) then
-                                    local sWorld = nil
-                                    if sim.GetWorldLocation then
-                                        sWorld = sim:GetWorldLocation()
-                                    elseif sim.K2_GetActorLocation then
-                                        sWorld = sim:K2_GetActorLocation()
-                                    end
-                                    if sWorld and type(sWorld.X) == "number" and (math.abs(sWorld.X) > 100.0 or math.abs(sWorld.Y) > 100.0) then
-                                        local sMap = ma:K2_GetActorLocation()
-                                        if sMap and type(sMap.X) == "number" then
-                                            mapX = sMap.X + (targetWX - sWorld.X) * scale
-                                            mapY = sMap.Y + (targetWY - sWorld.Y) * scale
-                                            mapZ = sMap.Z + (targetWZ - sWorld.Z) * scale
-                                            calibrated = true
-                                            break
-                                        end
-                                    end
-                                end
-                            end
+                    if sWorld and type(sWorld.X) == "number" and (math.abs(sWorld.X) > 100.0 or math.abs(sWorld.Y) > 100.0) then
+                        local sMap = ma:K2_GetActorLocation()
+                        if sMap and type(sMap.X) == "number" then
+                            mapX = sMap.X + (targetWX - sWorld.X) * scale
+                            mapY = sMap.Y + (targetWY - sWorld.Y) * scale
+                            mapZ = sMap.Z + (targetWZ - sWorld.Z) * scale
                         end
                     end
-                end)
-
-                local mv = mp.MapView
-                local curLoc = mp.K2_GetActorLocation and mp:K2_GetActorLocation() or { X = 0, Y = 0, Z = 0 }
-
-                -- Call C++ UDMSMapView::AddCameraOffset(FFPVector) with the EXACT delta in meters from curLoc / scale!
-                -- (Avoids 2048m chunk wrap errors from comparing against CenterChunk/UnscaledOffset!)
-                local vlInfo = "none"
-                if Core.IsValidObj(mv) and mv.ViewLocation ~= nil and mv.AddCameraOffset then
-                    local okAdd, errAdd = pcall(function()
-                        local curWorldX = (curLoc.X or 0.0) / scale
-                        local curWorldY = (curLoc.Y or 0.0) / scale
-                        local curWorldZ = (curLoc.Z or 0.0) / scale
-                        local dX = (targetWX - curWorldX) * 0.01
-                        local dY = (targetWY - curWorldY) * 0.01
-                        local dZ = (targetWZ - curWorldZ) * 0.01
-                        local fpDelta = {
-                            X = { Value = math.floor(dX * 65536.0 + 0.5) },
-                            Y = { Value = math.floor(dY * 65536.0 + 0.5) },
-                            Z = { Value = math.floor(dZ * 65536.0 + 0.5) },
-                        }
-                        mv:AddCameraOffset(fpDelta)
-                        local afterX, afterY, afterZ = Core.GetFPVector(mv.ViewLocation)
-                        vlInfo = string.format("delta=(%.1f,%.1f,%.1f) after=(%.1f,%.1f,%.1f)",
-                            dX, dY, dZ, afterX, afterY, afterZ)
-                    end)
-                    if not okAdd then
-                        vlInfo = "AddCameraOffset_err=" .. tostring(errAdd)
-                    end
                 end
+            end
+        end)
 
-                Core.Log(string.format("[BetterMapMarkers] MapNav: scale=%.6f curMap=(%.1f,%.1f,%.1f) targetMap=(%.1f,%.1f,%.1f) vl=%s",
-                    scale, curLoc.X or 0, curLoc.Y or 0, curLoc.Z or 0, mapX, mapY, mapZ, vlInfo))
+        local mv = mp.MapView
+        local curLoc = mp.K2_GetActorLocation and mp:K2_GetActorLocation() or { X = 0, Y = 0, Z = 0 }
 
-                -- Smoothly glide BP_MapPawn to targetMap
-                pcall(function()
-                    if mp.TargetCameraLocation ~= nil then
-                        mp.TargetCameraLocation.X = mapX
-                        mp.TargetCameraLocation.Y = mapY
-                        mp.TargetCameraLocation.Z = mapZ
-                    end
-                    mp.UseCameraInterp = true
-                end)
-                return
+        -- Call C++ UDMSMapView::AddCameraOffset(FFPVector) with the EXACT delta in meters from curLoc / scale!
+        -- (Avoids 2048m chunk wrap errors from comparing against CenterChunk/UnscaledOffset!)
+        local vlInfo = "none"
+        if Core.IsValidObj(mv) and mv.ViewLocation ~= nil and mv.AddCameraOffset then
+            local okAdd, errAdd = pcall(function()
+                local curWorldX = (curLoc.X or 0.0) / scale
+                local curWorldY = (curLoc.Y or 0.0) / scale
+                local curWorldZ = (curLoc.Z or 0.0) / scale
+                local dX = (targetWX - curWorldX) * 0.01
+                local dY = (targetWY - curWorldY) * 0.01
+                local dZ = (targetWZ - curWorldZ) * 0.01
+                local fpDelta = {
+                    X = { Value = math.floor(dX * 65536.0 + 0.5) },
+                    Y = { Value = math.floor(dY * 65536.0 + 0.5) },
+                    Z = { Value = math.floor(dZ * 65536.0 + 0.5) },
+                }
+                mv:AddCameraOffset(fpDelta)
+                local afterX, afterY, afterZ = Core.GetFPVector(mv.ViewLocation)
+                vlInfo = string.format("delta=(%.1f,%.1f,%.1f) after=(%.1f,%.1f,%.1f)",
+                    dX, dY, dZ, afterX, afterY, afterZ)
+            end)
+            if not okAdd then
+                vlInfo = "AddCameraOffset_err=" .. tostring(errAdd)
             end
         end
+
+        Core.Log(string.format("[BetterMapMarkers] MapNav: scale=%.6f curMap=(%.1f,%.1f,%.1f) targetMap=(%.1f,%.1f,%.1f) vl=%s",
+            scale, curLoc.X or 0, curLoc.Y or 0, curLoc.Z or 0, mapX, mapY, mapZ, vlInfo))
+
+        -- Smoothly glide BP_MapPawn to targetMap
+        pcall(function()
+            if mp.TargetCameraLocation ~= nil then
+                mp.TargetCameraLocation.X = mapX
+                mp.TargetCameraLocation.Y = mapY
+                mp.TargetCameraLocation.Z = mapZ
+            end
+            mp.UseCameraInterp = true
+        end)
     end)
 end
 
@@ -3181,18 +3142,16 @@ local MapHooksRegistered  = false
 local PendingPanelRefresh = {} -- panelAddr -> true (coalesces burst RefreshList calls on map open)
 
 local function InjectMapMarkersGearButton(pc)
-    -- O(1) fast path: if our gear button is already alive in the Map Markers header, skip FindAllOf completely!
+    -- O(1) fast path: if our gear button is already alive in the Map Markers header, return immediately!
     if Core.IsValidObj(ActiveHeaderGearBtn) then return end
     local gearTex = GetGearIconTexture()
     if not Core.IsValidObj(gearTex) then return end
-    local okP, poiList = pcall(FindAllOf, "WBP_MapPOIList_C")
-    if not (okP and poiList) then return end
-    for _, poi in ipairs(poiList) do
-        if Core.IsValidObj(poi) then
-            local pAddr = poi:GetAddress()
-            if not HeaderGearChecked[pAddr] and not (HeaderGearInjected[pAddr] and Core.IsValidObj(HeaderGearInjected[pAddr])) then
-                HeaderGearChecked[pAddr] = true
-                -- Locate the "Map Markers" title text inside WBP_MapPOIList_C to place the gear icon at the top-right of its orange header bar
+    local okP, poi = pcall(FindFirstOf, "WBP_MapPOIList_C")
+    if not (okP and Core.IsValidObj(poi)) then return end
+    local pAddr = poi:GetAddress()
+    if not HeaderGearChecked[pAddr] and not (HeaderGearInjected[pAddr] and Core.IsValidObj(HeaderGearInjected[pAddr])) then
+        HeaderGearChecked[pAddr] = true
+        -- Locate the "Map Markers" title text inside WBP_MapPOIList_C to place the gear icon at the top-right of its orange header bar
                 local titleWidget = nil
                 local visited = {}
                 local function findHeaderTitle(w, depth)
@@ -3279,8 +3238,6 @@ local function InjectMapMarkersGearButton(pc)
                         end
                     end)
                 end
-            end
-        end
     end
 end
 
@@ -3795,6 +3752,7 @@ function Feature.OnMapLoad()
     HeaderGearInjected = {}
     HeaderGearChecked = {}
     ActiveHeaderGearBtn = nil
+    CachedHudMarkerManager = nil
     MapHooksRegistered = false
     PendingPanelRefresh = {}
     TrackedHudMarkers = {}
