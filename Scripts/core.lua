@@ -3,7 +3,7 @@
 
 local Core = {}
 
-Core.VERSION = "0.1.45"
+Core.VERSION = "0.1.46"
 
 -- Shared Unreal Engine UMG enum constants (replaces magic integer literals across features)
 Core.VIS = {

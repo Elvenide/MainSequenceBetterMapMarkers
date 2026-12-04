@@ -2203,6 +2203,10 @@ local function SyncSingleOffscreenMarker(cached, marker, nameW)
 end
 
 local function SyncAllOffscreenNameWidgets(forceRuleEval)
+    -- Pause HUD marker evaluation while the World Map is open (gameplay HUD is hidden behind BP_MapPawn_C)
+    if not forceRuleEval and IsWorldMapOpen() then
+        return next(TrackedHudMarkers) ~= nil
+    end
     RuleEvalTickCounter = RuleEvalTickCounter + 1
     local evalRules = forceRuleEval or ((RuleEvalTickCounter % 2) == 0)
     if evalRules then
@@ -2248,6 +2252,7 @@ end
 
 local function ApplyStylingToBuiltinHudMarker(marker, forceRestyle)
     if not Core.IsValidObj(marker) then return end
+    if not forceRestyle and IsWorldMapOpen() then return end
     local addr = marker:GetAddress()
     local cached = TrackedHudMarkers[addr]
     local mName = (cached and IsValidMarkerLabel(cached.Name) and cached.Name) or nil
@@ -3170,8 +3175,14 @@ local function EnhanceMapObjectEntry(entry, pc, isPlayerRow)
 end
 
 local HeaderGearInjected = {} -- poiAddr -> gearBtn
+local HeaderGearChecked  = {} -- poiAddr -> true (avoid re-walking non-"Map Markers" POI lists)
+local ActiveHeaderGearBtn = nil
+local MapHooksRegistered  = false
+local PendingPanelRefresh = {} -- panelAddr -> true (coalesces burst RefreshList calls on map open)
 
 local function InjectMapMarkersGearButton(pc)
+    -- O(1) fast path: if our gear button is already alive in the Map Markers header, skip FindAllOf completely!
+    if Core.IsValidObj(ActiveHeaderGearBtn) then return end
     local gearTex = GetGearIconTexture()
     if not Core.IsValidObj(gearTex) then return end
     local okP, poiList = pcall(FindAllOf, "WBP_MapPOIList_C")
@@ -3179,7 +3190,8 @@ local function InjectMapMarkersGearButton(pc)
     for _, poi in ipairs(poiList) do
         if Core.IsValidObj(poi) then
             local pAddr = poi:GetAddress()
-            if not (HeaderGearInjected[pAddr] and Core.IsValidObj(HeaderGearInjected[pAddr])) then
+            if not HeaderGearChecked[pAddr] and not (HeaderGearInjected[pAddr] and Core.IsValidObj(HeaderGearInjected[pAddr])) then
+                HeaderGearChecked[pAddr] = true
                 -- Locate the "Map Markers" title text inside WBP_MapPOIList_C to place the gear icon at the top-right of its orange header bar
                 local titleWidget = nil
                 local visited = {}
@@ -3232,12 +3244,14 @@ local function InjectMapMarkersGearButton(pc)
                                 pcall(function() gs:SetVerticalAlignment(2); gs:SetPadding({ Left = 4.0, Top = 0.0, Right = 6.0, Bottom = 0.0 }) end)
                             end
                             HeaderGearInjected[pAddr] = gearBtn
+                            ActiveHeaderGearBtn = gearBtn
                         elseif pCls == "Overlay" and parent.AddChildToOverlay then
                             local gs = parent:AddChildToOverlay(gearBox)
                             if Core.IsValidObj(gs) then
                                 pcall(function() gs:SetHorizontalAlignment(3); gs:SetVerticalAlignment(2); gs:SetPadding({ Left = 0.0, Top = 0.0, Right = 6.0, Bottom = 0.0 }) end)
                             end
                             HeaderGearInjected[pAddr] = gearBtn
+                            ActiveHeaderGearBtn = gearBtn
                         elseif pCls == "CanvasPanel" and parent.AddChildToCanvas then
                             local gs = parent:AddChildToCanvas(gearBox)
                             if Core.IsValidObj(gs) then
@@ -3249,6 +3263,7 @@ local function InjectMapMarkersGearButton(pc)
                                 end)
                             end
                             HeaderGearInjected[pAddr] = gearBtn
+                            ActiveHeaderGearBtn = gearBtn
                         elseif pCls == "Border" and parent.AddChild then
                             local hBox = Core.CreateRawWidget(PATHS.HorizontalBoxClass, outer)
                             if Core.IsValidObj(hBox) then
@@ -3259,6 +3274,7 @@ local function InjectMapMarkersGearButton(pc)
                                 if Core.IsValidObj(gs) then pcall(function() gs:SetVerticalAlignment(2); gs:SetPadding({ Left = 4.0, Top = 0.0, Right = 4.0, Bottom = 0.0 }) end) end
                                 parent:AddChild(hBox)
                                 HeaderGearInjected[pAddr] = gearBtn
+                                ActiveHeaderGearBtn = gearBtn
                             end
                         end
                     end)
@@ -3268,21 +3284,52 @@ local function InjectMapMarkersGearButton(pc)
     end
 end
 
+local function CollectMapObjectEntries(root, outList, visited, depth)
+    if depth > 6 or not Core.IsValidObj(root) then return end
+    local a = root:GetAddress()
+    if visited[a] then return end
+    visited[a] = true
+    local clsName = ""
+    pcall(function() clsName = SafeStr(root:GetClass():GetFName()) end)
+    if clsName == "WBP_MapObjectEntry_C" then
+        outList[#outList + 1] = root
+        return
+    end
+    pcall(function()
+        if Core.IsValidObj(root.WidgetTree) and Core.IsValidObj(root.WidgetTree.RootWidget) then
+            CollectMapObjectEntries(root.WidgetTree.RootWidget, outList, visited, depth + 1)
+        end
+        if root.GetChildrenCount and root.GetChildAt then
+            local n = tonumber(root:GetChildrenCount()) or 0
+            for i = 0, math.min(n, 256) - 1 do
+                local ch = root:GetChildAt(i)
+                if Core.IsValidObj(ch) then
+                    CollectMapObjectEntries(ch, outList, visited, depth + 1)
+                end
+            end
+        end
+    end)
+end
+
 local function EnhanceMapMarkersPanel(panel)
     if not Core.IsValidObj(panel) then return end
-    -- Ensure WBP_MapObjectEntry_C RowClick & Delete hooks are registered now that the World Map is loaded!
-    if Feature and Feature.RegisterHooks then pcall(Feature.RegisterHooks) end
+    -- Ensure WBP_MapObjectEntry_C RowClick & Delete hooks are registered ONCE per map load (not on every RefreshList!)
+    if not MapHooksRegistered then
+        MapHooksRegistered = true
+        if Feature and Feature.RegisterHooks then pcall(Feature.RegisterHooks) end
+    end
     local pc = Core.GetLocalPlayerController()
     if not Core.IsValidObj(pc) then return end
     pcall(InjectMapMarkersGearButton, pc)
     local container = panel.Container
     if not Core.IsValidObj(container) then return end
 
-    -- 1. Enhance every built-in WBP_MapObjectEntry_C row AND collect active marker keys to prune orphaned temporary marker colors!
+    -- 1. Walk panel.Container directly (ZERO FindAllOf UObject scans!) to enhance every built-in WBP_MapObjectEntry_C row
     local activeKeys = {}
     local nativeRowCount = 0
-    local okEntries, entries = pcall(FindAllOf, "WBP_MapObjectEntry_C")
-    if okEntries and entries then
+    local entries = {}
+    CollectMapObjectEntries(container, entries, {}, 0)
+    if #entries > 0 then
         for _, node in ipairs(entries) do
             if Core.IsValidObj(node) then
                 local eAddr = node:GetAddress()
@@ -3550,14 +3597,18 @@ function Feature.RegisterHooks()
         end
     )
 
-    -- 3. Native WBP_MapMarkers_C:RefreshList (single clean pass; re-attaches cached CustomBox without recreating children!)
+    -- 3. Native WBP_MapMarkers_C:RefreshList (debounced per panel to coalesce map-open bursts into one pass!)
     Core.TryRegisterHook(
         "BMM_MapMarkers_RefreshList",
         "/Game/Blueprints/Widgets/Display/WBP_MapMarkers.WBP_MapMarkers_C:RefreshList",
         function(Context)
             local panel = Context:get()
             if not Core.IsValidObj(panel) then return end
-            ExecuteInGameThread(function()
+            local pAddr = panel:GetAddress()
+            if PendingPanelRefresh[pAddr] then return end
+            PendingPanelRefresh[pAddr] = true
+            ExecuteInGameThreadWithDelay(60, function()
+                PendingPanelRefresh[pAddr] = nil
                 if Core.IsValidObj(panel) then
                     pcall(EnhanceMapMarkersPanel, panel)
                 end
@@ -3753,6 +3804,10 @@ function Feature.OnMapLoad()
     TrackedMapPanels = {}
     EnhancedEntries = {}
     HeaderGearInjected = {}
+    HeaderGearChecked = {}
+    ActiveHeaderGearBtn = nil
+    MapHooksRegistered = false
+    PendingPanelRefresh = {}
     TrackedHudMarkers = {}
     TrackedDistanceTexts = {}
     HoverBorderByButton = {}
