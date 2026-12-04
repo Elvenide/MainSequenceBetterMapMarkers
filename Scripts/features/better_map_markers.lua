@@ -3696,40 +3696,29 @@ function Feature.RegisterHooks()
         end
     end)
 
-    -- 3e. Sync native HUD markers immediately after closing the World Map (in case HUDMarkerManager was hidden while Map was open)
+    -- 3e. Lightweight sync after closing the World Map (zero FindAllOf / zero forced restyle stutter!)
     Core.TryRegisterHook(
         "BMM_MapPawn_CloseMap",
         "/Game/Blueprints/Player/Map/BP_MapPawn.BP_MapPawn_C:CloseMap",
         function()
             ExecuteInGameThreadWithDelay(150, function()
-                pcall(EnsureHudOverlay)
-                pcall(RefreshAllBuiltinHudMarkers)
-            end)
-        end
-    )
-
-    -- 3f. Observe BP_MapPawn:SnapViewToObject once to log exact UDMSMapView.ViewLocation after native station click!
-    Core.TryRegisterHook(
-        "BMM_MapPawn_SnapViewToObject",
-        "/Game/Blueprints/Player/Map/BP_MapPawn.BP_MapPawn_C:SnapViewToObject",
-        function(Context)
-            local mp = Context:get()
-            if not Core.IsValidObj(mp) then return end
-            ExecuteInGameThreadWithDelay(80, function()
-                if not Core.IsValidObj(mp) then return end
-                pcall(function()
-                    local loc = mp:K2_GetActorLocation()
-                    local tcl = mp.TargetCameraLocation
-                    local vlStr = "nil"
-                    if Core.IsValidObj(mp.MapView) and mp.MapView.ViewLocation ~= nil then
-                        local vx, vy, vz = Core.GetFPVector(mp.MapView.ViewLocation)
-                        vlStr = string.format("(%.1f,%.1f,%.1f)", vx, vy, vz)
+                -- Only rebuild custom HUD actors if any enabled custom waypoint actually lost its marker/actor
+                local needsOverlay = false
+                for _, wp in ipairs(State.waypoints) do
+                    if wp.enabled ~= false then
+                        local entry = ActiveNativeMarkers["wp:" .. tostring(wp.id)]
+                        if not (entry and Core.IsValidObj(entry.Actor) and Core.IsValidObj(entry.Marker)) then
+                            needsOverlay = true
+                            break
+                        end
                     end
-                    Core.Log(string.format("[BetterMapMarkers] SnapViewToObject diag: actor=(%.1f,%.1f,%.1f) target=(%.1f,%.1f,%.1f) vl=%s interp=%s",
-                        loc and loc.X or 0, loc and loc.Y or 0, loc and loc.Z or 0,
-                        tcl and tcl.X or 0, tcl and tcl.Y or 0, tcl and tcl.Z or 0,
-                        vlStr, tostring(mp.UseCameraInterp)))
-                end)
+                end
+                if needsOverlay then
+                    pcall(EnsureHudOverlay)
+                end
+                if EvaluateAllMarkerRulesNow then
+                    pcall(EvaluateAllMarkerRulesNow)
+                end
             end)
         end
     )
