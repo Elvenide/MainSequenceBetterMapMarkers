@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="icon.png" alt="Elvenide's Better Map Markers" width="128" height="128" />
+</p>
+
 # Elvenide's Better Map Markers
 
 **Elvenide's Better Map Markers** enhances *Main Sequence*'s built-in Map Markers system with custom marker colors, named off-screen HUD directional arrows, live player tracking markers, and custom save-safe waypoints, built with UE4SS Lua.
